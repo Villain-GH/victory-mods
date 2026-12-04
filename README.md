@@ -2,6 +2,10 @@
 
 Two drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 like the fork.
 
+![First person, with the speedometer and fuel gauge bottom right](docs/first-person-speedometer.png)
+
+![Third person, same HUD](docs/third-person-speedometer.png)
+
 Apply from the fork's source root, on any branch of the fork:
 
     /path/to/victory-mods/apply.sh                 # both sets
