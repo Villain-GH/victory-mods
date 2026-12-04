@@ -1,0 +1,53 @@
+From 8168be63d4957ceea3544c57f27003ce97b3bdb0 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 16:46:16 -0600
+Subject: [PATCH 05/12] Speedometer: a driven car's speed from the one global
+ that followed it in two launches (+0x9e2a960); the median of five read 0 in
+ Run C
+
+---
+ .../victory-gpu/src/host/panel/speedometer.rs | 21 ++++++++++---------
+ 1 file changed, 11 insertions(+), 10 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index dc81cc4..95c0471 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -20,13 +20,15 @@
+ //!   ([`TRAIN_SPEED`]): 8 rising to 16.7 as the train left, 16.5 cruising,
+ //!   about 0 at the next stop (run 15:51). Used whenever not driving;
+ //!   riding as a car's passenger is not tested;
+-//! - a driven car's speed: five floats that hold the same value ([`SPEED`]): 0 in every
+-//!   stop, 16 and 21 in two fast phases (run 15:51). The median of those
+-//!   that read as a plausible speed is shown, so one of them moving or
+-//!   meaning something else in another launch does not make the speed
+-//!   wrong. Taken as metres a second (inferred from the values, not
+-//!   confirmed against the title's own display). An offset found in an
+-//!   earlier launch (+0x9589568) did not follow the speed in a later one.
++//! - a driven car's speed: the float at [`SPEED`], 0 in every stop, 16 and
++//!   21 in two fast phases (run 15:51), and following the car in a later
++//!   launch (Run C, 16:5x) as the length of the velocity in the three floats
++//!   before it. Of the five floats that held the same value in run 15:51,
++//!   only this one did in Run C: the other four read 0 while driving, so
++//!   their median showed 0. Taken as metres a second (inferred from the
++//!   values, not confirmed against the title's own display). An offset
++//!   found in an earlier launch (+0x9589568) did not follow the speed in a
++//!   later one.
+ //!
+ //! The offsets are for this build of the title. Values that cannot be read
+ //! or a flag other than 1 hide the speedometer. Read through the kernel
+@@ -52,9 +54,8 @@ const ABOARD: usize = 0x856_87f7;
+ const DRIVING: usize = 0x74e_1760;
+ /// A ridden train's speed (f32, metres a second).
+ const TRAIN_SPEED: [usize; 2] = [0x712_88f0, 0x712_8910];
+-/// The vehicle's speed (f32, metres a second): offsets in the image that
+-/// held the same value.
+-const SPEED: [usize; 5] = [0x958_b928, 0x9e2_a960, 0x9ef_3e2c, 0x9ef_3e5c, 0x9ef_436c];
++/// A driven car's speed (f32, metres a second).
++const SPEED: [usize; 1] = [0x9e2_a960];
+ /// Faster than any vehicle: a value above it is not a speed.
+ const MAX_SPEED: f32 = 150.0;
+ 
+-- 
+2.56.1
+

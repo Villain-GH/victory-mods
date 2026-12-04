@@ -1,0 +1,143 @@
+From 715332706f952259b8f0c5cbf1b369e7e8706838 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 16:11:14 -0600
+Subject: [PATCH 04/12] Speedometer: shown aboard any vehicle; a ridden train's
+ speed from two title globals found live (tools/scan-record.py)
+
+---
+ .../victory-gpu/src/host/panel/speedometer.rs | 32 +++++++---
+ tools/scan-record.py                          | 61 +++++++++++++++++++
+ 2 files changed, 83 insertions(+), 10 deletions(-)
+ create mode 100644 tools/scan-record.py
+
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index 61e5c3b..dc81cc4 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -9,11 +9,18 @@
+ //! TrueType text painted by GDI into the HUD surface, repainted only when the
+ //! shown speed changes.
+ //!
+-//! Both values are the title's globals, at offsets in its main image found
+-//! with `VICTORY_MEMSCAN` and `tools/scan-live.py` (2026-11-29):
+-//! - in a vehicle: a byte, 1 in a vehicle and 0 on foot ([`IN_VEHICLE`]);
+-//!   it followed every get-in and get-out of a live watch, in two launches;
+-//! - speed: five floats that hold the same value ([`SPEED`]): 0 in every
++//! The values are the title's globals, at offsets in its main image found
++//! with `VICTORY_MEMSCAN`, `tools/scan-live.py` and `tools/scan-record.py`
++//! (2026-11-29):
++//! - aboard any vehicle: a byte, 1 in a car and on a train, 0 on foot
++//!   ([`ABOARD`]); it followed every get-in and get-out of a live watch;
++//! - driving: a byte, 1 at a car's wheel, 0 on foot and on a train
++//!   ([`DRIVING`]); it followed get-ins and get-outs in two launches;
++//! - a train's speed, riding one: two floats holding the same value
++//!   ([`TRAIN_SPEED`]): 8 rising to 16.7 as the train left, 16.5 cruising,
++//!   about 0 at the next stop (run 15:51). Used whenever not driving;
++//!   riding as a car's passenger is not tested;
++//! - a driven car's speed: five floats that hold the same value ([`SPEED`]): 0 in every
+ //!   stop, 16 and 21 in two fast phases (run 15:51). The median of those
+ //!   that read as a plausible speed is shown, so one of them moving or
+ //!   meaning something else in another launch does not make the speed
+@@ -39,8 +46,12 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
+ 
+ use super::{GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
+ 
+-/// The in-a-vehicle byte, as an offset in the title's main image.
+-const IN_VEHICLE: usize = 0x74e_1760;
++/// The aboard-a-vehicle byte, as an offset in the title's main image.
++const ABOARD: usize = 0x856_87f7;
++/// The at-a-car's-wheel byte.
++const DRIVING: usize = 0x74e_1760;
++/// A ridden train's speed (f32, metres a second).
++const TRAIN_SPEED: [usize; 2] = [0x712_88f0, 0x712_8910];
+ /// The vehicle's speed (f32, metres a second): offsets in the image that
+ /// held the same value.
+ const SPEED: [usize; 5] = [0x958_b928, 0x9e2_a960, 0x9ef_3e2c, 0x9ef_3e5c, 0x9ef_436c];
+@@ -218,13 +229,14 @@ fn median_speed(readings: impl IntoIterator<Item = f32>) -> Option<f32> {
+     Some(v[v.len() / 2])
+ }
+ 
+-/// The vehicle's speed in metres a second, when the player is in a vehicle.
++/// The vehicle's speed in metres a second, when the player is aboard one.
+ fn vehicle_speed() -> Option<f32> {
+     let base = crate::title_image()?;
+-    if read::<u8>(base + IN_VEHICLE)? != 1 {
++    if read::<u8>(base + ABOARD)? != 1 {
+         return None;
+     }
+-    median_speed(SPEED.iter().filter_map(|&at| read::<f32>(base + at)))
++    let speeds: &[usize] = if read::<u8>(base + DRIVING)? == 1 { &SPEED } else { &TRAIN_SPEED };
++    median_speed(speeds.iter().filter_map(|&at| read::<f32>(base + at)))
+ }
+ 
+ pub(super) struct Speedometer {
+diff --git a/tools/scan-record.py b/tools/scan-record.py
+new file mode 100644
+index 0000000..5cf55f1
+--- /dev/null
++++ b/tools/scan-record.py
+@@ -0,0 +1,61 @@
++#!/usr/bin/env python3
++"""Record the running title's changing globals for later matching, when the
++moments that matter are not on a timer (a train's stops): picks the f32s of
++the title's writable image pages that change over the first PICK seconds,
++then records just those twice a second for SECONDS into OUT.npz
++(addresses, times, values). Match them afterwards to the times you noted.
++
++    scan-record.py PID BASE END PICK SECONDS OUT.npz
++"""
++import sys
++import time
++
++import numpy as np
++
++
++def ranges(pid, lo, hi):
++    out = []
++    for line in open(f"/proc/{pid}/maps"):
++        span, perms = line.split()[:2]
++        a, b = (int(x, 16) for x in span.split("-"))
++        if a >= lo and b <= hi and perms.startswith("rw"):
++            out.append((a, b))
++    return out
++
++
++def main():
++    pid, lo, hi = int(sys.argv[1]), int(sys.argv[2], 16), int(sys.argv[3], 16)
++    pick, secs, out = float(sys.argv[4]), float(sys.argv[5]), sys.argv[6]
++    spans = ranges(pid, lo, hi)
++    mem = open(f"/proc/{pid}/mem", "rb", buffering=0)
++
++    def read_all():
++        parts = []
++        for a, b in spans:
++            mem.seek(a)
++            parts.append(np.frombuffer(mem.read(b - a), dtype=np.float32))
++        return np.concatenate(parts)
++
++    addrs = np.concatenate([np.arange(a, b, 4, dtype=np.uint64) for a, b in spans])
++    first = read_all()
++    changed = np.zeros(addrs.shape, bool)
++    start = time.time()
++    while time.time() - start < pick:
++        time.sleep(0.5)
++        with np.errstate(invalid="ignore"):
++            v = read_all()
++            changed |= np.isfinite(v) & (v != first) & (np.abs(v) < 400)
++    idx = np.flatnonzero(changed)
++    print(f"{idx.size} of {addrs.size} f32s changed in {pick:.0f} s; recording them {secs:.0f} s", flush=True)
++    times, rows = [], []
++    start = time.time()
++    while time.time() - start < secs:
++        times.append(time.time())
++        rows.append(read_all()[idx])
++        time.sleep(max(0.0, 0.5 - (time.time() - start) % 0.5))
++    np.savez(out, addrs=addrs[idx], times=np.array(times), values=np.array(rows, np.float32))
++    print(f"{len(times)} samples of {idx.size} addresses in {out}")
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.56.1
+

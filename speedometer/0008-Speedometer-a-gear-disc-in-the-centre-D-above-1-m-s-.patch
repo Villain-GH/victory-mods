@@ -1,0 +1,196 @@
+From 4f504c55fa29361e3e5c0bd72b83f7fbeaa9400d Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 17:43:30 -0600
+Subject: [PATCH 08/12] Speedometer: a gear disc in the centre, D above 1 m/s
+ and P below (R not told apart: the speed read is a length); tools/scan-int.py
+ for integers such as money
+
+---
+ .../victory-gpu/src/host/panel/speedometer.rs | 41 +++++++----
+ tools/scan-int.py                             | 70 +++++++++++++++++++
+ 2 files changed, 98 insertions(+), 13 deletions(-)
+ create mode 100644 tools/scan-int.py
+
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index 00be255..3d38072 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -70,6 +70,12 @@ const SWEEP_DEG: f32 = 270.0;
+ /// The dial's radius and the tick numbers' radius, as parts of half the size.
+ const RADIUS: f32 = 0.96;
+ const LABEL_RADIUS: f32 = 0.56;
++/// The gear disc in the dial's centre, as a part of the dial's radius; the
++/// shader uses the same number.
++const GEAR_RADIUS: f32 = 0.16;
++/// Above this speed (metres a second) the gear shows D, else P. The speed
++/// read is a length, never below 0, so R (reversing) is not told apart yet.
++const MOVING: f32 = 1.0;
+ /// How much of the way to the read speed the needle moves each frame.
+ const NEEDLE_EASE: f32 = 0.25;
+ 
+@@ -140,9 +146,11 @@ float4 ps(V v) : SV_Target {
+     over(acc, float3(0.92, 0.94, 0.97), tick * (major ? 1.0 : 0.55));
+ 
+     // The numbers (painted by GDI on black: brightness is coverage).
++    // Inside the gear disc they are the gear's letter, drawn black on it below.
++    float gear_r = R * 0.16;
+     float4 tx = labels.SampleLevel(samp, v.uv, 0);
+     float la = saturate(max(tx.r, max(tx.g, tx.b)));
+-    if (la > 0.0) over(acc, tx.rgb / la, la);
++    if (la > 0.0 && r > gear_r) over(acc, tx.rgb / la, la);
+ 
+     // The needle, tapering to its tip, and its hub.
+     float na = START + SWEEP * saturate(fill);
+@@ -152,8 +160,9 @@ float4 ps(V v) : SV_Target {
+     float half_w = lerp(R * 0.032, R * 0.006, saturate(along / (R * 0.80)));
+     float needle = inside(across, half_w) * step(-R * 0.14, along) * inside(along, R * 0.80);
+     over(acc, float3(1.0, 0.38, 0.16), needle);
+-    over(acc, float3(0.86, 0.88, 0.92), inside(r, R * 0.065));
+-    over(acc, float3(0.10, 0.11, 0.14), inside(r, R * 0.03));
++    // The gear disc: white, its letter black.
++    over(acc, float3(0.95, 0.96, 0.98), inside(r, gear_r));
++    if (r <= gear_r) over(acc, float3(0.0, 0.0, 0.0), la);
+ 
+     if (acc.a <= 0.002) discard;
+     return acc;
+@@ -240,10 +249,10 @@ fn vehicle_speed() -> Option<f32> {
+ pub(super) struct Speedometer {
+     gpu: Option<GpuHud>,
+     failed: bool,
+-    painted: Option<u32>,
++    painted: Option<(u32, char)>,
+     needle: f32,
+-    /// Big digits, units, tick numbers.
+-    fonts: Option<[HFONT; 3]>,
++    /// Big digits, units, tick numbers, the gear's letter.
++    fonts: Option<[HFONT; 4]>,
+ }
+ 
+ impl Drop for Speedometer {
+@@ -275,9 +284,10 @@ impl Speedometer {
+         Speedometer { gpu: None, failed: false, painted: None, needle: 0.0, fonts: None }
+     }
+ 
+-    /// The numbers: tick labels round the dial, the speed and its units in
+-    /// the open bottom of the dial. Black is "nothing" to the shader.
+-    fn paint(gdi: &GdiSurface, [big, small, label]: [HFONT; 3], value: u32, units: Units) {
++    /// The numbers: tick labels round the dial, the gear's letter in its
++    /// centre, the speed and its units in the open bottom of the dial. Black
++    /// is "nothing" to the shader.
++    fn paint(gdi: &GdiSurface, [big, small, label, gear_font]: [HFONT; 4], value: u32, gear: char, units: Units) {
+         gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, rgb(0, 0, 0));
+         let (cx, cy) = (gdi.w as f32 / 2.0, gdi.h as f32 / 2.0);
+         let half = cx.min(cy) * RADIUS;
+@@ -287,7 +297,10 @@ impl Speedometer {
+             let (x, y) = (cx + a.cos() * half * LABEL_RADIUS, cy + a.sin() * half * LABEL_RADIUS);
+             centred(gdi, label, x.round() as i32, (y - 5.0).round() as i32, &n.to_string(), COL_LABEL);
+         }
+-        let digits_y = (cy + half * 0.11).round() as i32;
++        // Centred on the disc: the font's cell is about its height.
++        centred(gdi, gear_font, cx as i32, (cy - 8.5).round() as i32, &gear.to_string(), COL_WHITE);
++        // Below the gear disc, the units below the digits' cell.
++        let digits_y = (cy + half * (GEAR_RADIUS + 0.07)).round() as i32;
+         centred(gdi, big, cx as i32, digits_y, &value.to_string(), COL_WHITE);
+         centred(gdi, small, cx as i32, digits_y + 36, units.label(), COL_UNITS);
+     }
+@@ -320,6 +333,7 @@ impl Speedometer {
+                 make_font(30, FW_BOLD.0 as i32, face),
+                 make_font(10, FW_BOLD.0 as i32, face),
+                 make_font(9, FW_BOLD.0 as i32, face),
++                make_font(15, FW_BOLD.0 as i32, face),
+             ]
+         });
+         if self.gpu.as_ref().is_none_or(|g| g.format != format) {
+@@ -333,9 +347,10 @@ impl Speedometer {
+         }
+         let Some(gpu) = &mut self.gpu else { return };
+         let value = shown.round() as u32;
+-        if self.painted != Some(value) || !gpu.initialized {
+-            gpu.repaint(|gdi| Self::paint(gdi, fonts, value, units));
+-            self.painted = Some(value);
++        let gear = if speed > MOVING { 'D' } else { 'P' };
++        if self.painted != Some((value, gear)) || !gpu.initialized {
++            gpu.repaint(|gdi| Self::paint(gdi, fonts, value, gear, units));
++            self.painted = Some((value, gear));
+         }
+         let draw_w = gpu.w.min(width.saturating_sub(MARGIN_RIGHT as u32 * 2).max(1));
+         let draw_h = gpu.h.min(height.saturating_sub(MARGIN_BOTTOM as u32 * 2).max(1));
+diff --git a/tools/scan-int.py b/tools/scan-int.py
+new file mode 100644
+index 0000000..9f9f297
+--- /dev/null
++++ b/tools/scan-int.py
+@@ -0,0 +1,70 @@
++#!/usr/bin/env python3
++"""Find an integer (money, ammo) in the running title's memory through
++/proc/PID/mem: every anonymous read-write mapping below 1<<37 (the title's
++space) and the title image's writable pages, as aligned i32.
++
++    scan-int.py PID IMAGE_LO IMAGE_HI VALUE[,VALUE...] OUT.npy [--only PREV.npy]
++
++OUT.npy gets the addresses whose i32 equals one of the values; with --only,
++just the addresses of PREV.npy are read (to narrow after the value changed).
++"""
++import sys
++
++import numpy as np
++
++CHUNK = 64 << 20
++
++
++def spans(pid, lo, hi):
++    out = []
++    for line in open(f"/proc/{pid}/maps"):
++        f = line.split()
++        a, b = (int(x, 16) for x in f[0].split("-"))
++        path = f[5] if len(f) > 5 else ""
++        if not f[1].startswith("rw"):
++            continue
++        if (b <= 1 << 37 and path == "") or (a >= lo and b <= hi):
++            out.append((a, b))
++    return out
++
++
++def main():
++    pid, lo, hi = int(sys.argv[1]), int(sys.argv[2], 16), int(sys.argv[3], 16)
++    values = np.array([int(v) for v in sys.argv[4].split(",")], np.int32)
++    out = sys.argv[5]
++    mem = open(f"/proc/{pid}/mem", "rb", buffering=0)
++    if "--only" in sys.argv:
++        prev = np.load(sys.argv[sys.argv.index("--only") + 1])
++        hits = []
++        for a in prev:
++            try:
++                mem.seek(int(a))
++                if np.frombuffer(mem.read(4), np.int32)[0] in values:
++                    hits.append(a)
++            except OSError:
++                pass
++        hits = np.array(hits, np.uint64)
++    else:
++        found, total = [], 0
++        for a, b in spans(pid, lo, hi):
++            for s in range(a, b, CHUNK):
++                n = min(CHUNK, b - s)
++                try:
++                    mem.seek(s)
++                    buf = mem.read(n)
++                except OSError:
++                    continue
++                total += len(buf)
++                v = np.frombuffer(buf[: len(buf) // 4 * 4], np.int32)
++                idx = np.flatnonzero(np.isin(v, values))
++                found.append(s + 4 * idx.astype(np.uint64))
++        hits = np.concatenate(found) if found else np.array([], np.uint64)
++        print(f"read {total >> 20} MB")
++    np.save(out, hits)
++    print(f"{hits.size} addresses hold {sys.argv[4]}; in {out}")
++    img = hits[(hits >= lo) & (hits < hi)]
++    print(f"{img.size} of them in the title image:", " ".join(f"title+{int(x) - lo:#x}" for x in img[:20]))
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.56.1
+

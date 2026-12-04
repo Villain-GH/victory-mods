@@ -1,0 +1,566 @@
+From c16a9bb7e8528ea3035b318e0b610567a786ad1c Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 20:05:38 -0600
+Subject: [PATCH 11/12] speedometer: fuel and battery gauge
+
+Left of the NOS gauge while at a car's wheel, once the level has changed
+in this ride (none on bicycles, trains or as a passenger). The level is
+the title's own for the car driven (title+0x74dfc80, beside NOS); a pump
+icon, or a charging bolt where title+0x74dfc9c says the car is electric.
+Run H 11-29, four cars. Tools: the scans that found them.
+---
+ .../victory-gpu/src/host/panel/speedometer.rs | 129 ++++++++++++++++--
+ tools/scan-car.py                             | 105 ++++++++++++++
+ tools/scan-heap.py                            | 108 +++++++++++++++
+ tools/scan-live.py                            |  18 ++-
+ tools/scan-snap.py                            |  47 +++++++
+ 5 files changed, 398 insertions(+), 9 deletions(-)
+ create mode 100644 tools/scan-car.py
+ create mode 100644 tools/scan-heap.py
+ create mode 100644 tools/scan-snap.py
+
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index e160076..59aa42a 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -38,11 +38,12 @@
+ 
+ use std::sync::OnceLock;
+ 
+-use windows::Win32::Foundation::{COLORREF, RECT};
++use windows::Win32::Foundation::{COLORREF, POINT, RECT};
+ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+ use windows::Win32::Graphics::Gdi::{
+-    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteObject, DrawTextW, FW_BOLD, HFONT, SelectObject, SetTextColor,
++    CreateSolidBrush, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteObject, DrawTextW, FW_BOLD, GetStockObject, HFONT, NULL_PEN,
++    Polygon, SelectObject, SetTextColor,
+ };
+ use windows::core::w;
+ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+@@ -59,16 +60,35 @@ const SPEED: [usize; 1] = [0x9e2_a960];
+ /// back to 1 after (Run F, 18:14). No byte that says the car has NOS was
+ /// found, so the gauge shows once this is above 0 aboard ([`Speedometer`]).
+ const NOS: usize = 0x74d_fc8c;
++/// The fuel or battery left in the vehicle driven (f32, 1 full, 0 empty),
++/// beside [`NOS`]: falls only while the car moves, faster the faster it
++/// goes, and holds when it stops. It follows the car driven (Run H 11-29,
++/// four cars: 0.249 at a quarter tank, 0.447, and two electric 0.824 and
++/// 0.549). Each vehicle keeps its own copy in a record that moves between
++/// vehicles; this one does not.
++const FUEL: usize = 0x74d_fc80;
++/// 4 in an electric car, 0 in a gas one (u8, Run H 11-29: the same in two
++/// cars of each kind; so were bytes +0x0b and +0x0d after it, 1 electric).
++const ENGINE: usize = 0x74d_fc9c;
++const ENGINE_ELECTRIC: u8 = 4;
++/// 1 while the player is at a car's wheel, 0 on a train (Run D): the fuel
++/// gauge is shown only at a wheel, and only once the fuel has changed in
++/// this ride (bicycles have none, and the value holds the last car's; a
++/// passenger is at no wheel).
++const AT_WHEEL: usize = 0x74e_1760;
+ /// Faster than any vehicle: a value above it is not a speed.
+ const MAX_SPEED: f32 = 150.0;
+ 
+ /// Tells this HUD apart from the panel's two (`GpuHud::mode`).
+ const MODE_SPEEDOMETER: u8 = 3;
+ const MODE_NOS: u8 = 4;
++const MODE_FUEL: u8 = 5;
+ /// The NOS gauge's size, and the gap between it and the speedometer.
+ const NOS_SIZE: (u32, u32) = (92, 92);
+ const NOS_GAP: i32 = 10;
+ const COL_NOS: COLORREF = rgb(120, 190, 255);
++const COL_FUEL: COLORREF = rgb(255, 196, 92);
++const COL_CHARGE: COLORREF = rgb(110, 235, 140);
+ /// The layout size (before the panel's scale).
+ const SIZE: (u32, u32) = (156, 156);
+ const MARGIN_BOTTOM: i32 = 20;
+@@ -187,12 +207,13 @@ float4 ps(V v) : SV_Target {
+ }
+ "#;
+ 
+-/// The NOS gauge: a smaller smoked disc whose ring is lit blue to the NOS
+-/// left (`fill`), over the same sweep as the speedometer's scale, with the
+-/// GDI label texture (black is nothing) on top.
++/// The NOS and fuel gauges: a smaller smoked disc whose ring is lit to the
++/// level left (`fill`), over the same sweep as the speedometer's scale, with
++/// the GDI label texture (black is nothing) on top. `kind` 0: NOS, blue; 1:
++/// fuel, red when low to green when full.
+ const NOS_SHADER_SRC: &str = r#"
+ #define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+-cbuffer Gauge : register(b0) { float2 size; float fill; float unused; };
++cbuffer Gauge : register(b0) { float2 size; float fill; float kind; };
+ Texture2D<float4> labels : register(t0);
+ SamplerState samp : register(s0);
+ 
+@@ -233,7 +254,10 @@ float4 ps(V v) : SV_Target {
+     th = th - floor(th / (2.0 * PI)) * 2.0 * PI;
+     float t = th / SWEEP;
+     float ring = inside(abs(r - R * 0.78), R * 0.09) * step(t, 1.0);
+-    float3 lit = lerp(float3(0.20, 0.45, 1.0), float3(0.55, 0.85, 1.0), t);
++    float3 lit = kind < 0.5
++        ? lerp(float3(0.20, 0.45, 1.0), float3(0.55, 0.85, 1.0), t)
++        : (t < 0.5 ? lerp(float3(0.95, 0.20, 0.15), float3(1.0, 0.75, 0.20), t * 2.0)
++                   : lerp(float3(1.0, 0.75, 0.20), float3(0.30, 0.90, 0.40), t * 2.0 - 1.0));
+     over(acc, t <= fill ? lit : float3(0.17, 0.19, 0.25), ring);
+ 
+     float4 tx = labels.SampleLevel(samp, v.uv, 0);
+@@ -357,6 +381,13 @@ pub(super) struct Speedometer {
+     nos_failed: bool,
+     nos_seen: bool,
+     nos_painted: Option<u32>,
++    /// The fuel gauge, while at a car's wheel.
++    fuel_gpu: Option<GpuHud>,
++    fuel_failed: bool,
++    fuel_painted: Option<(u32, bool)>,
++    /// The fuel level when this ride began, and whether it has changed since.
++    fuel_start: Option<f32>,
++    fuel_seen: bool,
+ }
+ 
+ impl Drop for Speedometer {
+@@ -371,6 +402,34 @@ impl Drop for Speedometer {
+ // SAFETY: owned by `Panel`, used only under the presenter lock, like `GpuHud`.
+ unsafe impl Send for Speedometer {}
+ 
++/// A fuel pump, centred on `cx`, ending above `cy`: body with a window
++/// (black: see-through), base, hose and nozzle.
++fn pump(gdi: &GdiSurface, cx: i32, cy: i32) {
++    gdi.fill_rect(cx - 8, cy - 21, cx + 2, cy - 5, COL_FUEL);
++    gdi.fill_rect(cx - 6, cy - 19, cx, cy - 14, rgb(0, 0, 0));
++    gdi.fill_rect(cx - 10, cy - 5, cx + 4, cy - 3, COL_FUEL);
++    gdi.fill_rect(cx + 2, cy - 18, cx + 5, cy - 16, COL_FUEL);
++    gdi.fill_rect(cx + 5, cy - 18, cx + 7, cy - 8, COL_FUEL);
++    gdi.fill_rect(cx + 3, cy - 9, cx + 7, cy - 7, COL_FUEL);
++}
++
++/// A charging bolt, centred on `cx`, ending above `cy`.
++fn bolt(gdi: &GdiSurface, cx: i32, cy: i32) {
++    let p = |x: i32, y: i32| POINT { x: cx + x, y: cy + y };
++    let points = [p(2, -22), p(-6, -11), p(-1, -11), p(-3, -3), p(6, -14), p(1, -14), p(4, -22)];
++    // SAFETY: the surface's own memory DC; the brush is deselected and
++    // deleted before return, the stock pen needs no deleting.
++    unsafe {
++        let brush = CreateSolidBrush(COL_CHARGE);
++        let old_brush = SelectObject(gdi.dc, brush.into());
++        let old_pen = SelectObject(gdi.dc, GetStockObject(NULL_PEN));
++        let _ = Polygon(gdi.dc, &points);
++        let _ = SelectObject(gdi.dc, old_pen);
++        let _ = SelectObject(gdi.dc, old_brush);
++        let _ = DeleteObject(brush.into());
++    }
++}
++
+ /// `s` centred on `x`, from `y` down, in layout units.
+ fn centred(gdi: &GdiSurface, font: HFONT, x: i32, y: i32, s: &str, col: COLORREF) {
+     let mut wide: Vec<u16> = s.encode_utf16().collect();
+@@ -395,6 +454,11 @@ impl Speedometer {
+             nos_failed: false,
+             nos_seen: false,
+             nos_painted: None,
++            fuel_gpu: None,
++            fuel_failed: false,
++            fuel_painted: None,
++            fuel_start: None,
++            fuel_seen: false,
+         }
+     }
+ 
+@@ -436,6 +500,8 @@ impl Speedometer {
+         let Some(speed) = vehicle_speed() else {
+             self.needle = 0.0;
+             self.nos_seen = false;
++            self.fuel_start = None;
++            self.fuel_seen = false;
+             return;
+         };
+         let shown = speed * units.per_metre_a_second();
+@@ -474,7 +540,54 @@ impl Speedometer {
+         let (top, step) = units.scale();
+         let fill = (self.needle / top as f32).clamp(0.0, 1.0);
+         gpu.composite(host, list, back, (x, y), (draw_w, draw_h), &[draw_w as f32, draw_h as f32, fill, (top / step) as f32]);
+-        self.draw_nos(host, list, back, (x, y + draw_h as i32), format, fonts[1]);
++        let left = self.draw_fuel(host, list, back, (x, y + draw_h as i32), format, fonts[1]);
++        self.draw_nos(host, list, back, (left, y + draw_h as i32), format, fonts[1]);
++    }
++
++    /// The fuel gauge, left of the speedometer at `(left, bottom)` (its
++    /// bottom-left corner), while at a car's wheel. Returns the left edge the
++    /// next gauge goes left of: the fuel gauge's, or `left` without it.
++    fn draw_fuel(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (left, bottom): (i32, i32), format: DXGI_FORMAT, font: HFONT) -> i32 {
++        let Some(base) = crate::title_image() else { return left };
++        if read::<u8>(base + AT_WHEEL) != Some(1) || self.fuel_failed {
++            return left;
++        }
++        let Some(level) = read::<f32>(base + FUEL).filter(|l| l.is_finite()).map(|l| l.clamp(0.0, 1.0)) else {
++            return left;
++        };
++        if self.fuel_gpu.as_ref().is_none_or(|g| g.format != format) {
++            std::mem::forget(self.fuel_gpu.take());
++            self.fuel_gpu = GpuHud::new(host, format, MODE_FUEL, NOS_SIZE, NOS_SHADER_SRC);
++            self.fuel_failed = self.fuel_gpu.is_none();
++            self.fuel_painted = None;
++            if self.fuel_failed {
++                tracing::warn!("speedometer: the fuel gauge could not be made; not drawn");
++            }
++        }
++        let start = *self.fuel_start.get_or_insert(level);
++        self.fuel_seen |= (level - start).abs() > 1e-4;
++        if !self.fuel_seen {
++            return left;
++        }
++        let Some(gpu) = &mut self.fuel_gpu else { return left };
++        let percent = (level * 100.0).round() as u32;
++        let electric = read::<u8>(base + ENGINE) == Some(ENGINE_ELECTRIC);
++        if self.fuel_painted != Some((percent, electric)) || !gpu.initialized {
++            gpu.repaint(|gdi| {
++                gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, rgb(0, 0, 0));
++                let (cx, cy) = (gdi.w as i32 / 2, gdi.h as i32 / 2);
++                if electric { bolt(gdi, cx, cy) } else { pump(gdi, cx, cy) }
++                centred(gdi, font, cx, cy + 2, &format!("{percent}%"), COL_WHITE);
++            });
++            self.fuel_painted = Some((percent, electric));
++        }
++        let x = left - NOS_GAP - gpu.w as i32;
++        let y = bottom - gpu.h as i32;
++        if x < 0 || y < 0 {
++            return left;
++        }
++        gpu.composite(host, list, back, (x, y), (gpu.w, gpu.h), &[gpu.w as f32, gpu.h as f32, level, 1.0]);
++        x
+     }
+ 
+     /// The NOS gauge, left of the speedometer at `(left, bottom)` (its
+diff --git a/tools/scan-car.py b/tools/scan-car.py
+new file mode 100644
+index 0000000..002605f
+--- /dev/null
++++ b/tools/scan-car.py
+@@ -0,0 +1,105 @@
++#!/usr/bin/env python3
++"""One car of the fuel-pointer hunt (read only, /proc/PID/mem).
++
++    scan-car.py PID BASE OUT_DIR LABEL
++
++1. Finds the car's energy (fuel or battery, f32 0..1) in the title image's
++   data [BASE+0x67a2000, BASE+0xab8f000): falls over 25 s of driving, holds
++   over 10 s stopped, falls again over 20 s, cued with notify-send.
++2. While the player stays in the car: every u64 in the title's memory below
++   our own (0x2000000000) and in its image that points into
++   [energy - 0x8000, energy]: OUT_DIR/LABEL-pointers.npz (where, value).
++The hunt keeps the places whose value less the energy's address is the same
++in every car (scan-car-match.py).
++"""
++import struct
++import subprocess
++import sys
++import time
++
++import numpy as np
++
++POOL = (0x67A2000, 0xAB8F000)
++OURS = 0x2000000000
++BACK = 0x8000
++
++
++def cue(text):
++    subprocess.Popen(["notify-send", "-e", "-t", "4000", "VIctory fuel hunt", text])
++    subprocess.Popen(["paplay", "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"])
++
++
++def f32s(mem, lo, hi):
++    mem.seek(lo)
++    return np.frombuffer(mem.read(hi - lo), np.float32).copy()
++
++
++def energy(mem, base):
++    lo, hi = base + POOL[0], base + POOL[1]
++    keep = np.ones((hi - lo) // 4, bool)
++    for secs, cond, text in [(25, "fall", "DRIVE 25 s"), (10, "steady", "STOP, stay in the car 10 s"), (20, "fall", "DRIVE 20 s")]:
++        cue(text)
++        start = time.time()
++        first = prev = None
++        time.sleep(1.5)
++        while time.time() - start < secs:
++            v = f32s(mem, lo, hi)
++            with np.errstate(invalid="ignore"):
++                if first is None:
++                    first = v
++                elif cond == "fall":
++                    keep &= np.isfinite(v) & (v > 1e-3) & (v <= 1.0) & (v <= prev)
++                else:
++                    keep &= v == first
++            prev = v
++            time.sleep(0.25)
++        if cond == "fall":
++            keep &= prev < first
++    idx = np.flatnonzero(keep)
++    return [(lo + int(i) * 4, float(prev[i])) for i in idx]
++
++
++def pointers(pid, mem, ends, image):
++    ends = np.sort(np.array(ends, np.uint64))
++    lo, hi = ends[0] - BACK, ends[-1]
++    wheres, values = [], []
++    for line in open(f"/proc/{pid}/maps"):
++        span, perms = line.split()[:2]
++        a, b = (int(x, 16) for x in span.split("-"))
++        if not perms.startswith("rw") or not (b <= OURS or image[0] <= a < image[1]):
++            continue
++        for c in range(a, b, 64 << 20):
++            d = min(b, c + (64 << 20))
++            try:
++                mem.seek(c)
++                v = np.frombuffer(mem.read(d - c), np.uint64)
++            except (OSError, ValueError):
++                continue
++            i = np.flatnonzero((v >= lo) & (v <= hi))
++            if i.size:
++                # Into [e - BACK, e] of some candidate e: the first e at or above it.
++                k = np.searchsorted(ends, v[i])
++                near = (k < ends.size) & ((ends[np.minimum(k, ends.size - 1)] - v[i]) <= BACK)
++                i = i[near]
++            wheres.append(c + i.astype(np.uint64) * 8)
++            values.append(v[i])
++    return np.concatenate(wheres or [np.zeros(0, np.uint64)]), np.concatenate(values or [np.zeros(0, np.uint64)])
++
++
++def main():
++    pid, base, out, label = int(sys.argv[1]), int(sys.argv[2], 16), sys.argv[3], sys.argv[4]
++    mem = open(f"/proc/{pid}/mem", "rb", buffering=0)
++    found = energy(mem, base)
++    print(f"{label}: {len(found)} energy candidates: " + ", ".join(f"title+{a - base:#x}={v:.4f}" for a, v in found[:12]), flush=True)
++    if not found:
++        cue("No fuel found: try again")
++        return
++    cue("Stay in the car a few seconds (pointer scan)")
++    w, v = pointers(pid, mem, [a for a, _ in found], (base, base + 0xB100000))
++    np.savez(f"{out}/{label}-pointers.npz", where=w, value=v, energy=np.array([a for a, _ in found], np.uint64))
++    print(f"{label}: {w.size} pointers into the {BACK:#x} bytes before a candidate", flush=True)
++    cue("Done: switch cars")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/scan-heap.py b/tools/scan-heap.py
+new file mode 100644
+index 0000000..88b16be
+--- /dev/null
++++ b/tools/scan-heap.py
+@@ -0,0 +1,108 @@
++#!/usr/bin/env python3
++"""Find the car's energy (fuel or battery, f32 0..1) in all the title's
++memory (read only, /proc/PID/mem): every rw mapping below our own
++(0x2000000000) and the title image. Whole passes, cued with notify-send:
++
++    drive: pass A; drive: pass B (B < A); stop: passes C, D (== B);
++    drive: pass E (E < D)
++
++    scan-heap.py PID BASE OUT.txt
++"""
++import subprocess
++import sys
++import time
++
++import numpy as np
++
++OURS = 0x2000000000
++CHUNK = 64 << 20
++
++
++def cue(text):
++    subprocess.Popen(["notify-send", "-e", "-t", "5000", "VIctory fuel hunt", text])
++    subprocess.Popen(["paplay", "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga"])
++
++
++def spans(pid, base):
++    out = []
++    for line in open(f"/proc/{pid}/maps"):
++        span, perms = line.split()[:2]
++        a, b = (int(x, 16) for x in span.split("-"))
++        if perms.startswith("rw") and (b <= OURS or base <= a < base + 0xB100000):
++            for c in range(a, b, CHUNK):
++                out.append((c, min(b, c + CHUNK)))
++    return out
++
++
++def read(mem, a, b):
++    try:
++        mem.seek(a)
++        return np.frombuffer(mem.read(b - a), np.float32)
++    except (OSError, ValueError):
++        return None
++
++
++def first(mem, chunks):
++    cands = {}
++    for a, b in chunks:
++        v = read(mem, a, b)
++        if v is None:
++            continue
++        with np.errstate(invalid="ignore"):
++            i = np.flatnonzero((v > 1e-3) & (v <= 1.0)).astype(np.uint32)
++        if i.size:
++            cands[a] = (i, v[i].copy())
++    return cands
++
++
++def again(mem, chunks, cands, keep):
++    out = {}
++    for a, b in chunks:
++        if a not in cands:
++            continue
++        i, old = cands[a]
++        v = read(mem, a, b)
++        if v is None:
++            continue
++        new = v[i]
++        ok = keep(old, new)
++        if ok.any():
++            out[a] = (i[ok], new[ok].copy())
++    return out
++
++
++def count(c):
++    return sum(i.size for i, _ in c.values())
++
++
++def main():
++    pid, base, out = int(sys.argv[1]), int(sys.argv[2], 16), sys.argv[3]
++    mem = open(f"/proc/{pid}/mem", "rb", buffering=0)
++    chunks = spans(pid, base)
++    cue("DRIVE and keep driving")
++    time.sleep(3)
++    t = time.time()
++    c = first(mem, chunks)
++    print(f"A: {count(c)} in 0..1 ({time.time() - t:.0f} s)", flush=True)
++    time.sleep(10)
++    c = again(mem, chunks, c, lambda o, n: (n < o) & (n > 1e-3))
++    print(f"B fell: {count(c)}", flush=True)
++    cue("STOP, stay in the car")
++    time.sleep(5)
++    c = again(mem, chunks, c, lambda o, n: n == n)
++    time.sleep(5)
++    c = again(mem, chunks, c, lambda o, n: n == o)
++    print(f"C, D steady: {count(c)}", flush=True)
++    cue("DRIVE again")
++    time.sleep(15)
++    c = again(mem, chunks, c, lambda o, n: (n < o) & (n > 1e-3))
++    print(f"E fell: {count(c)}", flush=True)
++    cue("Done: stay in this car")
++    with open(out, "w") as f:
++        for a, (i, v) in c.items():
++            for j, x in zip(i, v):
++                f.write(f"{a + int(j) * 4:#x} {x:.6f}\n")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tools/scan-live.py b/tools/scan-live.py
+index 2f52d28..f746be6 100644
+--- a/tools/scan-live.py
++++ b/tools/scan-live.py
+@@ -10,6 +10,9 @@ PHASE is SECONDS:COND:CUE, e.g. 10:zero:"Stay STOPPED". COND is
+     zero    |v| < 0.3 every sample of the phase (after its first 2 s)
+     fast    |v| > 4 every sample (after its first 4 s)
+     any     no condition
++    fall    0 < v <= 10000, never above the sample before, lower at the end
++            (by at least 1e-4 of the phase's first sample)
++    steady  the same as the phase's first sample every sample
+ The cue is shown with notify-send and a sound at the phase's start. OUT.txt
+ gets the addresses left (hex), with the mean of each phase.
+ """
+@@ -42,7 +45,7 @@ def read_all(mem, spans):
+ 
+ 
+ def cue(text, sound):
+-    subprocess.Popen(["notify-send", "-e", "-t", "4000", "VIctory speed test", text])
++    subprocess.Popen(["notify-send", "-e", "-t", "4000", "VIctory scan", text])
+     subprocess.Popen(["paplay", SOUND.format(sound)])
+ 
+ 
+@@ -61,6 +64,7 @@ def main():
+         cue(text, "bell" if cond == "zero" else "message-new-instant")
+         start = time.time()
+         total, n = np.zeros(addrs.shape, np.float64), 0
++        first = prev = None
+         while time.time() - start < secs:
+             v = read_all(mem, spans)
+             with np.errstate(invalid="ignore"):
+@@ -70,9 +74,21 @@ def main():
+                     keep &= ok & (np.abs(v) < 0.3)
+                 elif cond == "fast" and age > 4:
+                     keep &= ok & (np.abs(v) > 4) & (np.abs(v) < 150)
++                elif cond == "fall":
++                    keep &= ok & (v > 0) & (v <= 10000)
++                    if prev is not None:
++                        keep &= v <= prev
++                elif cond == "steady" and first is not None:
++                    keep &= v == first
++            if first is None:
++                first = v.copy()
++            prev = v.copy()
+             total += np.where(ok, v, 0)
+             n += 1
+             time.sleep(max(0.0, 0.5 - (time.time() - start) % 0.5))
++        if cond == "fall" and first is not None:
++            with np.errstate(invalid="ignore"):
++                keep &= prev < first - np.abs(first) * 1e-4
+         means.append(total / max(n, 1))
+         print(f"phase {k + 1} ({cond}, {secs:.0f} s): {int(keep.sum())} addresses left", flush=True)
+     cue("done", "complete")
+diff --git a/tools/scan-snap.py b/tools/scan-snap.py
+new file mode 100644
+index 0000000..6875ca4
+--- /dev/null
++++ b/tools/scan-snap.py
+@@ -0,0 +1,47 @@
++#!/usr/bin/env python3
++"""Save the writable pages of the running title's main image (read only,
++through /proc/PID/mem) as one snapshot, to compare snapshots taken in
++different states byte by byte (scan-snap-diff.py).
++
++    scan-snap.py PID BASE OUT_DIR LABEL
++
++BASE is the title image's base (hex). Writes OUT_DIR/LABEL.npz with every
++readable rw span of [BASE, BASE + 0xb100000) as uint8, and prints the
++aboard, at-wheel and fuel values read with it.
++"""
++import struct
++import sys
++
++import numpy as np
++
++SIZE = 0xB100000
++ABOARD, AT_WHEEL, FUEL = 0x85687F7, 0x74E1760, 0x9EF0A1C
++
++
++def main():
++    pid, base, out, label = int(sys.argv[1]), int(sys.argv[2], 16), sys.argv[3], sys.argv[4]
++    mem = open(f"/proc/{pid}/mem", "rb", buffering=0)
++    spans, parts = [], []
++    for line in open(f"/proc/{pid}/maps"):
++        span, perms = line.split()[:2]
++        a, b = (int(x, 16) for x in span.split("-"))
++        if a >= base and b <= base + SIZE and perms.startswith("rw"):
++            try:
++                mem.seek(a)
++                data = mem.read(b - a)
++            except OSError:
++                continue
++            spans.append((a - base, b - base))
++            parts.append(np.frombuffer(data, np.uint8))
++    np.savez(f"{out}/{label}.npz", spans=np.array(spans, np.int64), data=np.concatenate(parts))
++
++    def at(off, n):
++        mem.seek(base + off)
++        return mem.read(n)
++
++    fuel = struct.unpack("<f", at(FUEL, 4))[0]
++    print(f"{label}: {sum(b - a for a, b in spans) >> 20} MiB; aboard {at(ABOARD, 1)[0]} at_wheel {at(AT_WHEEL, 1)[0]} fuel {fuel:.4f}")
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.56.1
+

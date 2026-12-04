@@ -1,0 +1,93 @@
+From 9383b69f4a1cd9653cf6db6c62c1b292cbc13ba6 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 18:09:09 -0600
+Subject: [PATCH 09/12] Speedometer: R from the velocity along the vehicle's
+ heading (title+0x8568800, found live), D/R/P at 1 m/s
+
+---
+ .../victory-gpu/src/host/panel/speedometer.rs | 47 +++++++++++++++++--
+ 1 file changed, 43 insertions(+), 4 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index 3d38072..0509571 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -73,9 +73,17 @@ const LABEL_RADIUS: f32 = 0.56;
+ /// The gear disc in the dial's centre, as a part of the dial's radius; the
+ /// shader uses the same number.
+ const GEAR_RADIUS: f32 = 0.16;
+-/// Above this speed (metres a second) the gear shows D, else P. The speed
+-/// read is a length, never below 0, so R (reversing) is not told apart yet.
++/// The gear shows D when the vehicle goes forward faster than this (metres a
++/// second), R when it goes backward faster, else P.
+ const MOVING: f32 = 1.0;
++/// The velocity (three f32, metres a second, world axes) whose length is
++/// [`SPEED`].
++const VELOCITY: usize = 0x9e2_a954;
++/// A unit vector along which the player's vehicle faces, in the same axes:
++/// with the velocity driving forward and against it reversing, in two
++/// headings (Run F, 18:04). Next to [`ABOARD`]; of 89 unit vectors that did
++/// the same, most are camera vectors, which follow the view, not the car.
++const HEADING: usize = 0x856_8800;
+ /// How much of the way to the read speed the needle moves each frame.
+ const NEEDLE_EASE: f32 = 0.25;
+ 
+@@ -246,6 +254,28 @@ fn vehicle_speed() -> Option<f32> {
+     median_speed(SPEED.iter().filter_map(|&at| read::<f32>(base + at)))
+ }
+ 
++/// The vehicle's speed along the way it faces (metres a second; below 0
++/// reversing), or None when it cannot be read.
++fn forward_speed() -> Option<f32> {
++    let base = crate::title_image()?;
++    let v = read::<[f32; 3]>(base + VELOCITY)?;
++    let h = read::<[f32; 3]>(base + HEADING)?;
++    let d = v[0] * h[0] + v[1] * h[1] + v[2] * h[2];
++    d.is_finite().then_some(d)
++}
++
++/// The gear letter for a speed along the vehicle's heading.
++fn gear(forward: Option<f32>, speed: f32) -> char {
++    match forward {
++        Some(f) if f > MOVING => 'D',
++        Some(f) if f < -MOVING => 'R',
++        Some(_) => 'P',
++        // No heading: D or P from the speed alone.
++        None if speed > MOVING => 'D',
++        None => 'P',
++    }
++}
++
+ pub(super) struct Speedometer {
+     gpu: Option<GpuHud>,
+     failed: bool,
+@@ -347,7 +377,7 @@ impl Speedometer {
+         }
+         let Some(gpu) = &mut self.gpu else { return };
+         let value = shown.round() as u32;
+-        let gear = if speed > MOVING { 'D' } else { 'P' };
++        let gear = gear(forward_speed(), speed);
+         if self.painted != Some((value, gear)) || !gpu.initialized {
+             gpu.repaint(|gdi| Self::paint(gdi, fonts, value, gear, units));
+             self.painted = Some((value, gear));
+@@ -364,7 +394,16 @@ impl Speedometer {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::median_speed;
++    use super::{gear, median_speed};
++
++    #[test]
++    fn the_gear_follows_the_way_the_vehicle_goes() {
++        assert_eq!(gear(Some(5.0), 5.0), 'D');
++        assert_eq!(gear(Some(-5.0), 5.0), 'R');
++        assert_eq!(gear(Some(0.3), 0.4), 'P');
++        assert_eq!(gear(None, 5.0), 'D');
++        assert_eq!(gear(None, 0.2), 'P');
++    }
+ 
+     #[test]
+     fn the_median_leaves_out_what_is_not_a_speed() {
+-- 
+2.56.1
+

@@ -1,0 +1,562 @@
+From b3775ca0eb6eb918cdd74ddc6cc5c794522b52ca Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 16:01:59 -0600
+Subject: [PATCH 03/12] Speedometer: round dial (shader-drawn arc, ticks,
+ needle; GDI numbers), speed = median of five title globals found live
+ (tools/scan-live.py); the earlier offset did not follow speed in a second
+ launch. GpuHud takes its shader and root constants
+
+---
+ crates/victory-gpu/src/host/panel.rs          |  36 ++-
+ .../victory-gpu/src/host/panel/speedometer.rs | 266 +++++++++++++++---
+ tools/scan-live.py                            |  89 ++++++
+ 3 files changed, 333 insertions(+), 58 deletions(-)
+ create mode 100644 tools/scan-live.py
+
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index 70f7a9c..41db1e2 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -717,13 +717,13 @@ impl GdiSurface {
+     }
+ }
+ 
+-fn compile_shader(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
++fn compile_shader(src: &str, entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+     let mut code: Option<ID3DBlob> = None;
+     // SAFETY: static HLSL source and entry names.
+     unsafe {
+         D3DCompile(
+-            SHADER_SRC.as_ptr().cast(),
+-            SHADER_SRC.len(),
++            src.as_ptr().cast(),
++            src.len(),
+             s!("victory-hud"),
+             None,
+             None,
+@@ -759,12 +759,14 @@ struct GpuHud {
+ unsafe impl Send for GpuHud {}
+ 
+ impl GpuHud {
+-    /// A HUD of layout size `(w, h)`; `mode` tells HUDs of one drawer apart.
+-    fn new(host: &Host, format: DXGI_FORMAT, mode: u8, (w, h): (u32, u32)) -> Option<Self> {
++    /// A HUD of layout size `(w, h)` drawn by `shader` (HLSL with `vs` and
++    /// `ps` and its root signature: root constants at b0, the surface at t0);
++    /// `mode` tells HUDs of one drawer apart.
++    fn new(host: &Host, format: DXGI_FORMAT, mode: u8, (w, h): (u32, u32), shader: &str) -> Option<Self> {
+         let gdi = GdiSurface::new(w, h, scale())?;
+         let (w, h) = (gdi.pw, gdi.ph);
+-        let vs = compile_shader(s!("vs"), s!("vs_5_1")).ok()?;
+-        let ps = compile_shader(s!("ps"), s!("ps_5_1")).ok()?;
++        let vs = compile_shader(shader, s!("vs"), s!("vs_5_1")).ok()?;
++        let ps = compile_shader(shader, s!("ps"), s!("ps_5_1")).ok()?;
+         let pitch = (w * 4).next_multiple_of(256);
+         let upload_bytes = u64::from(pitch) * u64::from(h);
+         let uploads = (0..UPLOADS).map(|_| host.upload_buffer(upload_bytes)).collect::<Option<Vec<_>>>()?;
+@@ -875,8 +877,17 @@ impl GpuHud {
+     }
+ 
+     /// Blends the HUD onto `back` (in COPY_DEST, left so) at `(x, y)`,
+-    /// `size` pixels, uploading a fresh repaint first.
+-    fn composite(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (x, y): (i32, i32), (draw_w, draw_h): (u32, u32)) {
++    /// `size` pixels, uploading a fresh repaint first; `constants` go to the
++    /// shader's b0.
++    fn composite(
++        &mut self,
++        host: &Host,
++        list: &HostList,
++        back: &ID3D12Resource,
++        (x, y): (i32, i32),
++        (draw_w, draw_h): (u32, u32),
++        constants: &[f32],
++    ) {
+         let cmd = &list.list;
+         // SAFETY: open command list, live backbuffer in COPY_DEST, live HUD resources.
+         unsafe {
+@@ -928,8 +939,7 @@ impl GpuHud {
+             cmd.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
+             cmd.SetGraphicsRootSignature(&self.root);
+             cmd.SetPipelineState(&self.pso);
+-            let dims = [draw_w as f32, draw_h as f32];
+-            cmd.SetGraphicsRoot32BitConstants(0, 2, dims.as_ptr().cast(), 0);
++            cmd.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+             cmd.SetGraphicsRootDescriptorTable(1, self.srv_heap.GetGPUDescriptorHandleForHeapStart());
+             cmd.RSSetViewports(&[D3D12_VIEWPORT {
+                 TopLeftX: x as f32,
+@@ -1160,7 +1170,7 @@ impl Panel {
+         if self.gpu.as_ref().is_none_or(|g| (g.format, g.mode) != (format, mode)) {
+             std::mem::forget(self.gpu.take());
+             let size = if mode == MODE_COMPACT { COMPACT_SIZE } else { FULL_SIZE };
+-            self.gpu = GpuHud::new(host, format, mode, size);
++            self.gpu = GpuHud::new(host, format, mode, size, SHADER_SRC);
+             self.failed = self.gpu.is_none();
+             self.changed = true;
+         }
+@@ -1174,7 +1184,7 @@ impl Panel {
+         let x = (width as i32 - draw_w as i32 - MARGIN_RIGHT).max(0);
+         let y = MARGIN_TOP.min(height.saturating_sub(draw_h) as i32);
+ 
+-        gpu.composite(host, list, back, (x, y), (draw_w, draw_h));
++        gpu.composite(host, list, back, (x, y), (draw_w, draw_h), &[draw_w as f32, draw_h as f32]);
+         self.cost += began.elapsed();
+     }
+ }
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index 6c59155..61e5c3b 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -1,45 +1,154 @@
+-//! `VICTORY_SPEEDOMETER=1` (or `mph`; `kmh` for km/h): the vehicle's speed,
+-//! large, at the bottom-right of the output, drawn only while the player is
+-//! in a vehicle. Off without the switch; independent of the panel (`F3`).
++//! `VICTORY_SPEEDOMETER=1` (or `mph`; `kmh` for km/h): a round speedometer
++//! at the bottom-right of the output, drawn only while the player is in a
++//! vehicle: an arc filled to the speed (green, red near the top of the
++//! scale), ticks and their numbers, a needle, and the speed in large digits.
++//! Off without the switch; independent of the panel (`F3`).
++//!
++//! The dial (disc, arc, ticks, needle) is drawn by its own pixel shader, so
++//! its edges are smooth and the needle moves every frame; the numbers are
++//! TrueType text painted by GDI into the HUD surface, repainted only when the
++//! shown speed changes.
+ //!
+ //! Both values are the title's globals, at offsets in its main image found
+-//! with `VICTORY_MEMSCAN` (runs of 2026-11-29):
++//! with `VICTORY_MEMSCAN` and `tools/scan-live.py` (2026-11-29):
+ //! - in a vehicle: a byte, 1 in a vehicle and 0 on foot ([`IN_VEHICLE`]);
+-//!   it followed every get-in and get-out of a live watch;
+-//! - speed: a float ([`SPEED`]), 0 parked, rising with the throttle, 31 to
+-//!   47 driving fast, back to 0 braked to a stop. Taken as metres a second
+-//!   (the unit is inferred from those values, not confirmed against the
+-//!   title's own display).
++//!   it followed every get-in and get-out of a live watch, in two launches;
++//! - speed: five floats that hold the same value ([`SPEED`]): 0 in every
++//!   stop, 16 and 21 in two fast phases (run 15:51). The median of those
++//!   that read as a plausible speed is shown, so one of them moving or
++//!   meaning something else in another launch does not make the speed
++//!   wrong. Taken as metres a second (inferred from the values, not
++//!   confirmed against the title's own display). An offset found in an
++//!   earlier launch (+0x9589568) did not follow the speed in a later one.
+ //!
+-//! The offsets are for this build of the title. Values that cannot be read,
+-//! a flag other than 0 or 1, or a speed that is not a plausible number hide
+-//! the speedometer rather than show nonsense. Read through the kernel
++//! The offsets are for this build of the title. Values that cannot be read
++//! or a flag other than 1 hide the speedometer. Read through the kernel
+ //! (`ReadProcessMemory`), so an address that is not mapped never faults.
+ 
+ use std::sync::OnceLock;
+ 
++use windows::Win32::Foundation::{COLORREF, RECT};
+ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+-use windows::Win32::Graphics::Gdi::{DeleteObject, FW_BOLD, HFONT};
++use windows::Win32::Graphics::Gdi::{
++    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteObject, DrawTextW, FW_BOLD, HFONT, SelectObject, SetTextColor,
++};
+ use windows::core::w;
+ use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+ use windows_sys::Win32::System::Threading::GetCurrentProcess;
+ 
+-use super::{COL_GREEN, COL_TEXT, GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
++use super::{GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
+ 
+ /// The in-a-vehicle byte, as an offset in the title's main image.
+ const IN_VEHICLE: usize = 0x74e_1760;
+-/// The vehicle's speed (f32, metres a second), as an offset in the image.
+-const SPEED: usize = 0x958_9568;
++/// The vehicle's speed (f32, metres a second): offsets in the image that
++/// held the same value.
++const SPEED: [usize; 5] = [0x958_b928, 0x9e2_a960, 0x9ef_3e2c, 0x9ef_3e5c, 0x9ef_436c];
+ /// Faster than any vehicle: a value above it is not a speed.
+ const MAX_SPEED: f32 = 150.0;
+ 
+ /// Tells this HUD apart from the panel's two (`GpuHud::mode`).
+ const MODE_SPEEDOMETER: u8 = 3;
+ /// The layout size (before the panel's scale).
+-const SIZE: (u32, u32) = (136, 50);
+-const MARGIN_BOTTOM: i32 = 28;
+-const COL_SHADOW: windows::Win32::Foundation::COLORREF = rgb(0, 0, 0);
++const SIZE: (u32, u32) = (156, 156);
++const MARGIN_BOTTOM: i32 = 20;
++/// Where the dial's scale starts (degrees clockwise from 3 o'clock) and how
++/// far it sweeps: from bottom-left over the top to bottom-right. The
++/// shader uses the same numbers.
++const START_DEG: f32 = 135.0;
++const SWEEP_DEG: f32 = 270.0;
++/// The dial's radius and the tick numbers' radius, as parts of half the size.
++const RADIUS: f32 = 0.96;
++const LABEL_RADIUS: f32 = 0.56;
++/// How much of the way to the read speed the needle moves each frame.
++const NEEDLE_EASE: f32 = 0.25;
++
++const COL_WHITE: COLORREF = rgb(240, 244, 250);
++const COL_LABEL: COLORREF = rgb(176, 184, 198);
++const COL_UNITS: COLORREF = rgb(92, 222, 130);
++
++const SHADER_SRC: &str = r#"
++#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
++cbuffer Dial : register(b0) { float2 size; float fill; float steps; };
++Texture2D<float4> labels : register(t0);
++SamplerState samp : register(s0);
++
++struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
++
++[RootSignature(RS)]
++V vs(uint id : SV_VertexID) {
++    V v;
++    v.uv = float2((id << 1) & 2, id & 2);
++    v.pos = float4(v.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
++    return v;
++}
++
++static const float PI = 3.14159265;
++static const float START = 2.35619449;
++static const float SWEEP = 4.71238898;
++
++// Straight-alpha "over": `col` at coverage `a` on top of `acc`.
++void over(inout float4 acc, float3 col, float a) {
++    float out_a = a + acc.a * (1.0 - a);
++    if (out_a > 0.0) acc.rgb = (col * a + acc.rgb * acc.a * (1.0 - a)) / out_a;
++    acc.a = out_a;
++}
++
++// 1 inside, 0 outside, a pixel-wide edge at `edge`.
++float inside(float dist, float edge) { return 1.0 - smoothstep(edge - 0.75, edge + 0.75, dist); }
++
++[RootSignature(RS)]
++float4 ps(V v) : SV_Target {
++    float2 px = v.uv * size;
++    float2 d = px - size * 0.5;
++    float R = min(size.x, size.y) * 0.5 * 0.96;
++    float r = length(d);
++    float4 acc = float4(0.0, 0.0, 0.0, 0.0);
++
++    // Smoked-glass disc and its rim.
++    over(acc, float3(0.047, 0.055, 0.075), inside(r, R) * 0.80);
++    over(acc, float3(0.42, 0.46, 0.56), inside(abs(r - (R - 1.0)), 1.0) * 0.65);
++
++    // Where on the scale this pixel is: 0 at the start, 1 at the end.
++    float th = atan2(d.y, d.x) - START;
++    th = th - floor(th / (2.0 * PI)) * 2.0 * PI;
++    float t = th / SWEEP;
++    float on_scale = step(t, 1.0);
++
++    // The arc: lit to the speed, dim past it; red near the top.
++    float ring = inside(abs(r - R * 0.85), R * 0.045) * on_scale;
++    float3 lit = lerp(float3(0.36, 0.87, 0.51), float3(1.0, 0.30, 0.22), smoothstep(0.72, 0.95, t));
++    over(acc, t <= fill ? lit : float3(0.17, 0.19, 0.25), ring);
++
++    // Ticks: a long one at each numbered step, a short one between.
++    float seg = t * steps * 2.0;
++    float near_seg = round(seg);
++    bool major = fmod(near_seg, 2.0) < 0.5;
++    float arc_px = abs(seg - near_seg) * SWEEP / (steps * 2.0) * r;
++    float inner = major ? R * 0.66 : R * 0.71;
++    float tick = inside(arc_px, major ? 1.3 : 0.7) * step(inner, r) * step(r, R * 0.775) * on_scale;
++    over(acc, float3(0.92, 0.94, 0.97), tick * (major ? 1.0 : 0.55));
++
++    // The numbers (painted by GDI on black: brightness is coverage).
++    float4 tx = labels.SampleLevel(samp, v.uv, 0);
++    float la = saturate(max(tx.r, max(tx.g, tx.b)));
++    if (la > 0.0) over(acc, tx.rgb / la, la);
++
++    // The needle, tapering to its tip, and its hub.
++    float na = START + SWEEP * saturate(fill);
++    float2 dir = float2(cos(na), sin(na));
++    float along = dot(d, dir);
++    float across = abs(d.x * dir.y - d.y * dir.x);
++    float half_w = lerp(R * 0.032, R * 0.006, saturate(along / (R * 0.80)));
++    float needle = inside(across, half_w) * step(-R * 0.14, along) * inside(along, R * 0.80);
++    over(acc, float3(1.0, 0.38, 0.16), needle);
++    over(acc, float3(0.86, 0.88, 0.92), inside(r, R * 0.065));
++    over(acc, float3(0.10, 0.11, 0.14), inside(r, R * 0.03));
++
++    if (acc.a <= 0.002) discard;
++    return acc;
++}
++"#;
+ 
+ #[derive(Clone, Copy, Debug)]
+ enum Units {
+@@ -61,6 +170,14 @@ impl Units {
+             Units::Kmh => "KM/H",
+         }
+     }
++
++    /// The scale's top and the step between numbered ticks.
++    fn scale(self) -> (u32, u32) {
++        match self {
++            Units::Mph => (160, 20),
++            Units::Kmh => (260, 20),
++        }
++    }
+ }
+ 
+ fn units() -> Option<Units> {
+@@ -91,34 +208,39 @@ fn read<T: Copy + Default>(at: usize) -> Option<T> {
+     (ok != 0 && got == size_of::<T>()).then_some(value)
+ }
+ 
+-/// The speed to show, in `units`, when the player is in a vehicle.
+-fn shown_speed(units: Units) -> Option<u32> {
+-    let base = crate::title_image()?;
+-    if read::<u8>(base + IN_VEHICLE)? != 1 {
++/// The median of the readings that are plausible speeds.
++fn median_speed(readings: impl IntoIterator<Item = f32>) -> Option<f32> {
++    let mut v: Vec<f32> = readings.into_iter().map(f32::abs).filter(|s| s.is_finite() && *s <= MAX_SPEED).collect();
++    if v.is_empty() {
+         return None;
+     }
+-    let speed = read::<f32>(base + SPEED)?.abs();
+-    if !speed.is_finite() || speed > MAX_SPEED {
++    v.sort_by(f32::total_cmp);
++    Some(v[v.len() / 2])
++}
++
++/// The vehicle's speed in metres a second, when the player is in a vehicle.
++fn vehicle_speed() -> Option<f32> {
++    let base = crate::title_image()?;
++    if read::<u8>(base + IN_VEHICLE)? != 1 {
+         return None;
+     }
+-    Some((speed * units.per_metre_a_second()).round() as u32)
++    median_speed(SPEED.iter().filter_map(|&at| read::<f32>(base + at)))
+ }
+ 
+ pub(super) struct Speedometer {
+     gpu: Option<GpuHud>,
+     failed: bool,
+     painted: Option<u32>,
+-    fonts: Option<(HFONT, HFONT)>,
++    needle: f32,
++    /// Big digits, units, tick numbers.
++    fonts: Option<[HFONT; 3]>,
+ }
+ 
+ impl Drop for Speedometer {
+     fn drop(&mut self) {
+-        if let Some((big, small)) = self.fonts {
++        for font in self.fonts.into_iter().flatten() {
+             // SAFETY: fonts created by `make_font` for this speedometer.
+-            unsafe {
+-                let _ = DeleteObject(big.into());
+-                let _ = DeleteObject(small.into());
+-            }
++            let _ = unsafe { DeleteObject(font.into()) };
+         }
+     }
+ }
+@@ -126,19 +248,38 @@ impl Drop for Speedometer {
+ // SAFETY: owned by `Panel`, used only under the presenter lock, like `GpuHud`.
+ unsafe impl Send for Speedometer {}
+ 
++/// `s` centred on `x`, from `y` down, in layout units.
++fn centred(gdi: &GdiSurface, font: HFONT, x: i32, y: i32, s: &str, col: COLORREF) {
++    let mut wide: Vec<u16> = s.encode_utf16().collect();
++    // SAFETY: the surface's own memory DC and a live font.
++    unsafe {
++        let _ = SelectObject(gdi.dc, font.into());
++        let _ = SetTextColor(gdi.dc, col);
++        let mut r = RECT { left: x - 60, top: y, right: x + 60, bottom: gdi.h as i32 };
++        DrawTextW(gdi.dc, &mut wide, &mut r, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
++    }
++}
++
+ impl Speedometer {
+     pub(super) fn new() -> Speedometer {
+-        Speedometer { gpu: None, failed: false, painted: None, fonts: None }
++        Speedometer { gpu: None, failed: false, painted: None, needle: 0.0, fonts: None }
+     }
+ 
+-    fn paint(gdi: &GdiSurface, (big, small): (HFONT, HFONT), value: u32, units: Units) {
+-        gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, super::COL_BG);
+-        // Right-aligned in a fixed-pitch font: three digits' width.
+-        let number = format!("{value:>3}");
+-        gdi.text(big, 9, 3, 90, &number, COL_SHADOW);
+-        gdi.text(big, 8, 2, 90, &number, COL_TEXT);
+-        gdi.text(small, 94, 25, 40, units.label(), COL_SHADOW);
+-        gdi.text(small, 93, 24, 40, units.label(), COL_GREEN);
++    /// The numbers: tick labels round the dial, the speed and its units in
++    /// the open bottom of the dial. Black is "nothing" to the shader.
++    fn paint(gdi: &GdiSurface, [big, small, label]: [HFONT; 3], value: u32, units: Units) {
++        gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, rgb(0, 0, 0));
++        let (cx, cy) = (gdi.w as f32 / 2.0, gdi.h as f32 / 2.0);
++        let half = cx.min(cy) * RADIUS;
++        let (top, step) = units.scale();
++        for n in (0..=top).step_by(step as usize) {
++            let a = (START_DEG + SWEEP_DEG * n as f32 / top as f32).to_radians();
++            let (x, y) = (cx + a.cos() * half * LABEL_RADIUS, cy + a.sin() * half * LABEL_RADIUS);
++            centred(gdi, label, x.round() as i32, (y - 5.0).round() as i32, &n.to_string(), COL_LABEL);
++        }
++        let digits_y = (cy + half * 0.22).round() as i32;
++        centred(gdi, big, cx as i32, digits_y, &value.to_string(), COL_WHITE);
++        centred(gdi, small, cx as i32, digits_y + 30, units.label(), COL_UNITS);
+     }
+ 
+     /// Draws the speedometer onto `back` (in COPY_DEST, left so) when it is
+@@ -155,20 +296,33 @@ impl Speedometer {
+         if self.failed {
+             return;
+         }
+-        let Some(value) = shown_speed(units) else { return };
++        let Some(speed) = vehicle_speed() else {
++            self.needle = 0.0;
++            return;
++        };
++        let shown = speed * units.per_metre_a_second();
++        self.needle += (shown - self.needle) * NEEDLE_EASE;
+         #[cfg(feature = "diagnostics")]
+         let _ours = crate::replay::record::unrecorded();
+         let fonts = *self.fonts.get_or_insert_with(|| {
+             let face = w!("DejaVu Sans Mono");
+-            (make_font(34, FW_BOLD.0 as i32, face), make_font(13, FW_BOLD.0 as i32, face))
++            [
++                make_font(30, FW_BOLD.0 as i32, face),
++                make_font(10, FW_BOLD.0 as i32, face),
++                make_font(9, FW_BOLD.0 as i32, face),
++            ]
+         });
+         if self.gpu.as_ref().is_none_or(|g| g.format != format) {
+             std::mem::forget(self.gpu.take());
+-            self.gpu = GpuHud::new(host, format, MODE_SPEEDOMETER, SIZE);
++            self.gpu = GpuHud::new(host, format, MODE_SPEEDOMETER, SIZE, SHADER_SRC);
+             self.failed = self.gpu.is_none();
+             self.painted = None;
++            if self.failed {
++                tracing::warn!("speedometer: its HUD could not be made; not drawn");
++            }
+         }
+         let Some(gpu) = &mut self.gpu else { return };
++        let value = shown.round() as u32;
+         if self.painted != Some(value) || !gpu.initialized {
+             gpu.repaint(|gdi| Self::paint(gdi, fonts, value, units));
+             self.painted = Some(value);
+@@ -177,6 +331,28 @@ impl Speedometer {
+         let draw_h = gpu.h.min(height.saturating_sub(MARGIN_BOTTOM as u32 * 2).max(1));
+         let x = (width as i32 - draw_w as i32 - MARGIN_RIGHT).max(0);
+         let y = (height as i32 - draw_h as i32 - MARGIN_BOTTOM).max(0);
+-        gpu.composite(host, list, back, (x, y), (draw_w, draw_h));
++        let (top, step) = units.scale();
++        let fill = (self.needle / top as f32).clamp(0.0, 1.0);
++        gpu.composite(host, list, back, (x, y), (draw_w, draw_h), &[draw_w as f32, draw_h as f32, fill, (top / step) as f32]);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::median_speed;
++
++    #[test]
++    fn the_median_leaves_out_what_is_not_a_speed() {
++        assert_eq!(median_speed([16.0, 16.1, 15.9, f32::NAN, 1.0e30]), Some(16.0));
++        assert_eq!(median_speed([0.0, 0.0, 3.0]), Some(0.0));
++        assert_eq!(median_speed([-21.4, 21.4, 21.3]), Some(21.4));
++        assert_eq!(median_speed([f32::NAN]), None);
++    }
++
++    #[test]
++    fn the_dial_shader_compiles() {
++        use windows::core::s;
++        super::super::compile_shader(super::SHADER_SRC, s!("vs"), s!("vs_5_1")).expect("vs");
++        super::super::compile_shader(super::SHADER_SRC, s!("ps"), s!("ps_5_1")).expect("ps");
+     }
+ }
+diff --git a/tools/scan-live.py b/tools/scan-live.py
+new file mode 100644
+index 0000000..2f52d28
+--- /dev/null
++++ b/tools/scan-live.py
+@@ -0,0 +1,89 @@
++#!/usr/bin/env python3
++"""Find a changing value in the running title's globals live, without
++snapshots: reads every writable page of the title's main image through
++/proc/PID/mem twice a second while the player follows timed cues, and keeps
++the f32 addresses that match each phase's condition.
++
++    scan-live.py PID BASE END OUT.txt PHASE...
++
++PHASE is SECONDS:COND:CUE, e.g. 10:zero:"Stay STOPPED". COND is
++    zero    |v| < 0.3 every sample of the phase (after its first 2 s)
++    fast    |v| > 4 every sample (after its first 4 s)
++    any     no condition
++The cue is shown with notify-send and a sound at the phase's start. OUT.txt
++gets the addresses left (hex), with the mean of each phase.
++"""
++import struct
++import subprocess
++import sys
++import time
++
++import numpy as np
++
++SOUND = "/usr/share/sounds/freedesktop/stereo/{}.oga"
++
++
++def ranges(pid, lo, hi):
++    out = []
++    for line in open(f"/proc/{pid}/maps"):
++        span, perms = line.split()[:2]
++        a, b = (int(x, 16) for x in span.split("-"))
++        if a >= lo and b <= hi and perms.startswith("rw"):
++            out.append((a, b))
++    return out
++
++
++def read_all(mem, spans):
++    parts = []
++    for a, b in spans:
++        mem.seek(a)
++        parts.append(np.frombuffer(mem.read(b - a), dtype=np.float32))
++    return np.concatenate(parts)
++
++
++def cue(text, sound):
++    subprocess.Popen(["notify-send", "-e", "-t", "4000", "VIctory speed test", text])
++    subprocess.Popen(["paplay", SOUND.format(sound)])
++
++
++def main():
++    pid, lo, hi, out = int(sys.argv[1]), int(sys.argv[2], 16), int(sys.argv[3], 16), sys.argv[4]
++    phases = []
++    for p in sys.argv[5:]:
++        secs, cond, text = p.split(":", 2)
++        phases.append((float(secs), cond, text))
++    spans = ranges(pid, lo, hi)
++    addrs = np.concatenate([np.arange(a, b, 4, dtype=np.uint64) for a, b in spans])
++    mem = open(f"/proc/{pid}/mem", "rb", buffering=0)
++    keep = np.ones(addrs.shape, bool)
++    means = []
++    for k, (secs, cond, text) in enumerate(phases):
++        cue(text, "bell" if cond == "zero" else "message-new-instant")
++        start = time.time()
++        total, n = np.zeros(addrs.shape, np.float64), 0
++        while time.time() - start < secs:
++            v = read_all(mem, spans)
++            with np.errstate(invalid="ignore"):
++                ok = np.isfinite(v)
++                age = time.time() - start
++                if cond == "zero" and age > 2:
++                    keep &= ok & (np.abs(v) < 0.3)
++                elif cond == "fast" and age > 4:
++                    keep &= ok & (np.abs(v) > 4) & (np.abs(v) < 150)
++            total += np.where(ok, v, 0)
++            n += 1
++            time.sleep(max(0.0, 0.5 - (time.time() - start) % 0.5))
++        means.append(total / max(n, 1))
++        print(f"phase {k + 1} ({cond}, {secs:.0f} s): {int(keep.sum())} addresses left", flush=True)
++    cue("done", "complete")
++    idx = np.flatnonzero(keep)
++    with open(out, "w") as f:
++        for i in idx:
++            f.write(f"{int(addrs[i]):#x} " + " ".join(f"{m[i]:.3f}" for m in means) + "\n")
++    print(f"{idx.size} addresses in {out}")
++    for i in idx[:30]:
++        print(f"  {int(addrs[i]):#x} title+{int(addrs[i]) - lo:#x}  " + " ".join(f"{m[i]:.2f}" for m in means))
++
++
++if __name__ == "__main__":
++    main()
+-- 
+2.56.1
+

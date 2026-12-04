@@ -1,0 +1,29 @@
+From 7c281329b82f651741578f696bc94f54f2414bd0 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 16:54:12 -0600
+Subject: [PATCH 06/12] Speedometer: the speed's digits raised clear of the
+ units label
+
+---
+ crates/victory-gpu/src/host/panel/speedometer.rs | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index 95c0471..cfc8f0c 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -290,9 +290,9 @@ impl Speedometer {
+             let (x, y) = (cx + a.cos() * half * LABEL_RADIUS, cy + a.sin() * half * LABEL_RADIUS);
+             centred(gdi, label, x.round() as i32, (y - 5.0).round() as i32, &n.to_string(), COL_LABEL);
+         }
+-        let digits_y = (cy + half * 0.22).round() as i32;
++        let digits_y = (cy + half * 0.11).round() as i32;
+         centred(gdi, big, cx as i32, digits_y, &value.to_string(), COL_WHITE);
+-        centred(gdi, small, cx as i32, digits_y + 30, units.label(), COL_UNITS);
++        centred(gdi, small, cx as i32, digits_y + 36, units.label(), COL_UNITS);
+     }
+ 
+     /// Draws the speedometer onto `back` (in COPY_DEST, left so) when it is
+-- 
+2.56.1
+

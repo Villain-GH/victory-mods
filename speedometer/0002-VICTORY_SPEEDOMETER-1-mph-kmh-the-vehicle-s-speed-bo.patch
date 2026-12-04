@@ -1,0 +1,497 @@
+From 6e75371e9998174e7b076aeb65202d389d353d56 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 15:51:00 -0600
+Subject: [PATCH 02/12] VICTORY_SPEEDOMETER=1|mph|kmh: the vehicle's speed
+ bottom-right while in a vehicle, from two title globals found with memscan;
+ panel's HUD compositor shared (GpuHud::repaint, composite)
+
+---
+ crates/victory-gpu/src/host/panel.rs          | 180 +++++++++--------
+ .../victory-gpu/src/host/panel/speedometer.rs | 182 ++++++++++++++++++
+ crates/victory-gpu/src/lib.rs                 |  17 ++
+ crates/victory-hle/src/runtime.rs             |   1 +
+ 4 files changed, 299 insertions(+), 81 deletions(-)
+ create mode 100644 crates/victory-gpu/src/host/panel/speedometer.rs
+
+diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
+index 7ed5dea..70f7a9c 100644
+--- a/crates/victory-gpu/src/host/panel.rs
++++ b/crates/victory-gpu/src/host/panel.rs
+@@ -26,6 +26,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
+ 
+ use super::{Host, HostList, transition};
+ 
++mod speedometer;
++
+ const EVERY: Duration = Duration::from_millis(250);
+ const GRAPH_BARS: usize = 110;
+ const WINDOW_SAMPLES: usize = 240;
+@@ -502,7 +504,7 @@ impl GdiSurface {
+         unsafe {
+             let _ = SelectObject(self.dc, font.into());
+             let _ = SetTextColor(self.dc, col);
+-            let mut r = RECT { left: x, top: y, right: x + max_w, bottom: y + 20 };
++            let mut r = RECT { left: x, top: y, right: x + max_w, bottom: (self.h as i32).max(y + 20) };
+             DrawTextW(
+                 self.dc,
+                 &mut wide,
+@@ -757,8 +759,8 @@ struct GpuHud {
+ unsafe impl Send for GpuHud {}
+ 
+ impl GpuHud {
+-    fn new(host: &Host, format: DXGI_FORMAT, mode: u8) -> Option<Self> {
+-        let (w, h) = if mode == MODE_COMPACT { COMPACT_SIZE } else { FULL_SIZE };
++    /// A HUD of layout size `(w, h)`; `mode` tells HUDs of one drawer apart.
++    fn new(host: &Host, format: DXGI_FORMAT, mode: u8, (w, h): (u32, u32)) -> Option<Self> {
+         let gdi = GdiSurface::new(w, h, scale())?;
+         let (w, h) = (gdi.pw, gdi.ph);
+         let vs = compile_shader(s!("vs"), s!("vs_5_1")).ok()?;
+@@ -860,11 +862,98 @@ impl GpuHud {
+     }
+ 
+     fn update(&mut self, snapshot: &Snapshot) {
+-        self.gdi.paint(snapshot, self.mode);
++        let mode = self.mode;
++        self.repaint(|gdi| gdi.paint(snapshot, mode));
++    }
++
++    /// Paints the surface anew; the next [`GpuHud::composite`] uploads it.
++    fn repaint(&mut self, paint: impl FnOnce(&GdiSurface)) {
++        paint(&self.gdi);
+         self.turn = (self.turn + 1) % UPLOADS;
+         self.gdi.copy_to_upload(self.uploads[self.turn].1, self.pitch as usize);
+         self.fresh = true;
+     }
++
++    /// Blends the HUD onto `back` (in COPY_DEST, left so) at `(x, y)`,
++    /// `size` pixels, uploading a fresh repaint first.
++    fn composite(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (x, y): (i32, i32), (draw_w, draw_h): (u32, u32)) {
++        let cmd = &list.list;
++        // SAFETY: open command list, live backbuffer in COPY_DEST, live HUD resources.
++        unsafe {
++            if std::mem::take(&mut self.fresh) {
++                if self.initialized {
++                    cmd.ResourceBarrier(&[transition(
++                        &self.texture,
++                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                    )]);
++                }
++                let src = D3D12_TEXTURE_COPY_LOCATION {
++                    pResource: std::mem::transmute_copy(&self.uploads[self.turn].0),
++                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
++                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                            Offset: 0,
++                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
++                                Width: self.w,
++                                Height: self.h,
++                                Depth: 1,
++                                RowPitch: self.pitch,
++                            },
++                        },
++                    },
++                };
++                let dst = D3D12_TEXTURE_COPY_LOCATION {
++                    pResource: std::mem::transmute_copy(&self.texture),
++                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++                };
++                cmd.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
++                cmd.ResourceBarrier(&[transition(
++                    &self.texture,
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
++                )]);
++                self.initialized = true;
++            }
++
++            cmd.ResourceBarrier(&[transition(
++                back,
++                D3D12_RESOURCE_STATE_COPY_DEST,
++                D3D12_RESOURCE_STATE_RENDER_TARGET,
++            )]);
++            let rtv = host.rtv(Some(back), None);
++            cmd.OMSetRenderTargets(1, Some(&rtv), false, None);
++            cmd.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
++            cmd.SetGraphicsRootSignature(&self.root);
++            cmd.SetPipelineState(&self.pso);
++            let dims = [draw_w as f32, draw_h as f32];
++            cmd.SetGraphicsRoot32BitConstants(0, 2, dims.as_ptr().cast(), 0);
++            cmd.SetGraphicsRootDescriptorTable(1, self.srv_heap.GetGPUDescriptorHandleForHeapStart());
++            cmd.RSSetViewports(&[D3D12_VIEWPORT {
++                TopLeftX: x as f32,
++                TopLeftY: y as f32,
++                Width: draw_w as f32,
++                Height: draw_h as f32,
++                MinDepth: 0.0,
++                MaxDepth: 1.0,
++            }]);
++            cmd.RSSetScissorRects(&[RECT {
++                left: x,
++                top: y,
++                right: x + draw_w as i32,
++                bottom: y + draw_h as i32,
++            }]);
++            cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            cmd.DrawInstanced(3, 1, 0, 0);
++            cmd.ResourceBarrier(&[transition(
++                back,
++                D3D12_RESOURCE_STATE_RENDER_TARGET,
++                D3D12_RESOURCE_STATE_COPY_DEST,
++            )]);
++        }
++    }
+ }
+ 
+ pub(super) struct Panel {
+@@ -885,6 +974,7 @@ pub(super) struct Panel {
+     gpu: Option<GpuHud>,
+     failed: bool,
+     bench: Bench,
++    speedometer: speedometer::Speedometer,
+ }
+ 
+ impl Panel {
+@@ -908,6 +998,7 @@ impl Panel {
+             gpu: None,
+             failed: false,
+             bench: Bench::new(now),
++            speedometer: speedometer::Speedometer::new(),
+         }
+     }
+ 
+@@ -1054,6 +1145,7 @@ impl Panel {
+         format: DXGI_FORMAT,
+     ) {
+         self.output_size = [width, height];
++        self.speedometer.draw(host, list, back, (width, height), format);
+         let mode = mode_cell().load(Ordering::Relaxed);
+         if mode == MODE_HIDDEN || self.failed {
+             return;
+@@ -1067,7 +1159,8 @@ impl Panel {
+ 
+         if self.gpu.as_ref().is_none_or(|g| (g.format, g.mode) != (format, mode)) {
+             std::mem::forget(self.gpu.take());
+-            self.gpu = GpuHud::new(host, format, mode);
++            let size = if mode == MODE_COMPACT { COMPACT_SIZE } else { FULL_SIZE };
++            self.gpu = GpuHud::new(host, format, mode, size);
+             self.failed = self.gpu.is_none();
+             self.changed = true;
+         }
+@@ -1081,82 +1174,7 @@ impl Panel {
+         let x = (width as i32 - draw_w as i32 - MARGIN_RIGHT).max(0);
+         let y = MARGIN_TOP.min(height.saturating_sub(draw_h) as i32);
+ 
+-        let cmd = &list.list;
+-        // SAFETY: open command list, live backbuffer in COPY_DEST, live HUD resources.
+-        unsafe {
+-            if std::mem::take(&mut gpu.fresh) {
+-                if gpu.initialized {
+-                    cmd.ResourceBarrier(&[transition(
+-                        &gpu.texture,
+-                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+-                        D3D12_RESOURCE_STATE_COPY_DEST,
+-                    )]);
+-                }
+-                let src = D3D12_TEXTURE_COPY_LOCATION {
+-                    pResource: std::mem::transmute_copy(&gpu.uploads[gpu.turn].0),
+-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+-                            Offset: 0,
+-                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+-                                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+-                                Width: gpu.w,
+-                                Height: gpu.h,
+-                                Depth: 1,
+-                                RowPitch: gpu.pitch,
+-                            },
+-                        },
+-                    },
+-                };
+-                let dst = D3D12_TEXTURE_COPY_LOCATION {
+-                    pResource: std::mem::transmute_copy(&gpu.texture),
+-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+-                };
+-                cmd.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+-                cmd.ResourceBarrier(&[transition(
+-                    &gpu.texture,
+-                    D3D12_RESOURCE_STATE_COPY_DEST,
+-                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+-                )]);
+-                gpu.initialized = true;
+-            }
+-
+-            cmd.ResourceBarrier(&[transition(
+-                back,
+-                D3D12_RESOURCE_STATE_COPY_DEST,
+-                D3D12_RESOURCE_STATE_RENDER_TARGET,
+-            )]);
+-            let rtv = host.rtv(Some(back), None);
+-            cmd.OMSetRenderTargets(1, Some(&rtv), false, None);
+-            cmd.SetDescriptorHeaps(&[Some(gpu.srv_heap.clone())]);
+-            cmd.SetGraphicsRootSignature(&gpu.root);
+-            cmd.SetPipelineState(&gpu.pso);
+-            let dims = [draw_w as f32, draw_h as f32];
+-            cmd.SetGraphicsRoot32BitConstants(0, 2, dims.as_ptr().cast(), 0);
+-            cmd.SetGraphicsRootDescriptorTable(1, gpu.srv_heap.GetGPUDescriptorHandleForHeapStart());
+-            cmd.RSSetViewports(&[D3D12_VIEWPORT {
+-                TopLeftX: x as f32,
+-                TopLeftY: y as f32,
+-                Width: draw_w as f32,
+-                Height: draw_h as f32,
+-                MinDepth: 0.0,
+-                MaxDepth: 1.0,
+-            }]);
+-            cmd.RSSetScissorRects(&[RECT {
+-                left: x,
+-                top: y,
+-                right: x + draw_w as i32,
+-                bottom: y + draw_h as i32,
+-            }]);
+-            cmd.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+-            cmd.DrawInstanced(3, 1, 0, 0);
+-            cmd.ResourceBarrier(&[transition(
+-                back,
+-                D3D12_RESOURCE_STATE_RENDER_TARGET,
+-                D3D12_RESOURCE_STATE_COPY_DEST,
+-            )]);
+-        }
++        gpu.composite(host, list, back, (x, y), (draw_w, draw_h));
+         self.cost += began.elapsed();
+     }
+ }
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+new file mode 100644
+index 0000000..6c59155
+--- /dev/null
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -0,0 +1,182 @@
++//! `VICTORY_SPEEDOMETER=1` (or `mph`; `kmh` for km/h): the vehicle's speed,
++//! large, at the bottom-right of the output, drawn only while the player is
++//! in a vehicle. Off without the switch; independent of the panel (`F3`).
++//!
++//! Both values are the title's globals, at offsets in its main image found
++//! with `VICTORY_MEMSCAN` (runs of 2026-11-29):
++//! - in a vehicle: a byte, 1 in a vehicle and 0 on foot ([`IN_VEHICLE`]);
++//!   it followed every get-in and get-out of a live watch;
++//! - speed: a float ([`SPEED`]), 0 parked, rising with the throttle, 31 to
++//!   47 driving fast, back to 0 braked to a stop. Taken as metres a second
++//!   (the unit is inferred from those values, not confirmed against the
++//!   title's own display).
++//!
++//! The offsets are for this build of the title. Values that cannot be read,
++//! a flag other than 0 or 1, or a speed that is not a plausible number hide
++//! the speedometer rather than show nonsense. Read through the kernel
++//! (`ReadProcessMemory`), so an address that is not mapped never faults.
++
++use std::sync::OnceLock;
++
++use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
++use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
++use windows::Win32::Graphics::Gdi::{DeleteObject, FW_BOLD, HFONT};
++use windows::core::w;
++use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++use super::{COL_GREEN, COL_TEXT, GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
++
++/// The in-a-vehicle byte, as an offset in the title's main image.
++const IN_VEHICLE: usize = 0x74e_1760;
++/// The vehicle's speed (f32, metres a second), as an offset in the image.
++const SPEED: usize = 0x958_9568;
++/// Faster than any vehicle: a value above it is not a speed.
++const MAX_SPEED: f32 = 150.0;
++
++/// Tells this HUD apart from the panel's two (`GpuHud::mode`).
++const MODE_SPEEDOMETER: u8 = 3;
++/// The layout size (before the panel's scale).
++const SIZE: (u32, u32) = (136, 50);
++const MARGIN_BOTTOM: i32 = 28;
++const COL_SHADOW: windows::Win32::Foundation::COLORREF = rgb(0, 0, 0);
++
++#[derive(Clone, Copy, Debug)]
++enum Units {
++    Mph,
++    Kmh,
++}
++
++impl Units {
++    fn per_metre_a_second(self) -> f32 {
++        match self {
++            Units::Mph => 2.236_936,
++            Units::Kmh => 3.6,
++        }
++    }
++
++    fn label(self) -> &'static str {
++        match self {
++            Units::Mph => "MPH",
++            Units::Kmh => "KM/H",
++        }
++    }
++}
++
++fn units() -> Option<Units> {
++    static SET: OnceLock<Option<Units>> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let set = std::env::var("VICTORY_SPEEDOMETER").unwrap_or_default();
++        let units = match set.trim().to_ascii_lowercase().as_str() {
++            "1" | "mph" => Some(Units::Mph),
++            "kmh" => Some(Units::Kmh),
++            _ => None,
++        };
++        if let Some(units) = units {
++            tracing::info!(?units, "speedometer on (VICTORY_SPEEDOMETER): drawn while in a vehicle");
++        }
++        units
++    })
++}
++
++/// `size_of::<T>()` bytes of the title's memory at `at`, if they are there.
++fn read<T: Copy + Default>(at: usize) -> Option<T> {
++    let mut value = T::default();
++    let mut got = 0;
++    // SAFETY: reads this process's own memory into `value`; the kernel
++    // reports pages that are not there instead of faulting.
++    let ok = unsafe {
++        ReadProcessMemory(GetCurrentProcess(), at as *const _, (&raw mut value).cast(), size_of::<T>(), &mut got)
++    };
++    (ok != 0 && got == size_of::<T>()).then_some(value)
++}
++
++/// The speed to show, in `units`, when the player is in a vehicle.
++fn shown_speed(units: Units) -> Option<u32> {
++    let base = crate::title_image()?;
++    if read::<u8>(base + IN_VEHICLE)? != 1 {
++        return None;
++    }
++    let speed = read::<f32>(base + SPEED)?.abs();
++    if !speed.is_finite() || speed > MAX_SPEED {
++        return None;
++    }
++    Some((speed * units.per_metre_a_second()).round() as u32)
++}
++
++pub(super) struct Speedometer {
++    gpu: Option<GpuHud>,
++    failed: bool,
++    painted: Option<u32>,
++    fonts: Option<(HFONT, HFONT)>,
++}
++
++impl Drop for Speedometer {
++    fn drop(&mut self) {
++        if let Some((big, small)) = self.fonts {
++            // SAFETY: fonts created by `make_font` for this speedometer.
++            unsafe {
++                let _ = DeleteObject(big.into());
++                let _ = DeleteObject(small.into());
++            }
++        }
++    }
++}
++
++// SAFETY: owned by `Panel`, used only under the presenter lock, like `GpuHud`.
++unsafe impl Send for Speedometer {}
++
++impl Speedometer {
++    pub(super) fn new() -> Speedometer {
++        Speedometer { gpu: None, failed: false, painted: None, fonts: None }
++    }
++
++    fn paint(gdi: &GdiSurface, (big, small): (HFONT, HFONT), value: u32, units: Units) {
++        gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, super::COL_BG);
++        // Right-aligned in a fixed-pitch font: three digits' width.
++        let number = format!("{value:>3}");
++        gdi.text(big, 9, 3, 90, &number, COL_SHADOW);
++        gdi.text(big, 8, 2, 90, &number, COL_TEXT);
++        gdi.text(small, 94, 25, 40, units.label(), COL_SHADOW);
++        gdi.text(small, 93, 24, 40, units.label(), COL_GREEN);
++    }
++
++    /// Draws the speedometer onto `back` (in COPY_DEST, left so) when it is
++    /// on and the player is in a vehicle.
++    pub(super) fn draw(
++        &mut self,
++        host: &Host,
++        list: &HostList,
++        back: &ID3D12Resource,
++        (width, height): (u32, u32),
++        format: DXGI_FORMAT,
++    ) {
++        let Some(units) = units() else { return };
++        if self.failed {
++            return;
++        }
++        let Some(value) = shown_speed(units) else { return };
++        #[cfg(feature = "diagnostics")]
++        let _ours = crate::replay::record::unrecorded();
++        let fonts = *self.fonts.get_or_insert_with(|| {
++            let face = w!("DejaVu Sans Mono");
++            (make_font(34, FW_BOLD.0 as i32, face), make_font(13, FW_BOLD.0 as i32, face))
++        });
++        if self.gpu.as_ref().is_none_or(|g| g.format != format) {
++            std::mem::forget(self.gpu.take());
++            self.gpu = GpuHud::new(host, format, MODE_SPEEDOMETER, SIZE);
++            self.failed = self.gpu.is_none();
++            self.painted = None;
++        }
++        let Some(gpu) = &mut self.gpu else { return };
++        if self.painted != Some(value) || !gpu.initialized {
++            gpu.repaint(|gdi| Self::paint(gdi, fonts, value, units));
++            self.painted = Some(value);
++        }
++        let draw_w = gpu.w.min(width.saturating_sub(MARGIN_RIGHT as u32 * 2).max(1));
++        let draw_h = gpu.h.min(height.saturating_sub(MARGIN_BOTTOM as u32 * 2).max(1));
++        let x = (width as i32 - draw_w as i32 - MARGIN_RIGHT).max(0);
++        let y = (height as i32 - draw_h as i32 - MARGIN_BOTTOM).max(0);
++        gpu.composite(host, list, back, (x, y), (draw_w, draw_h));
++    }
++}
+diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
+index 8513c57..dfdc42f 100644
+--- a/crates/victory-gpu/src/lib.rs
++++ b/crates/victory-gpu/src/lib.rs
+@@ -145,6 +145,23 @@ pub fn frame_phase() -> u32 {
+ pub fn frames_begun() -> u64 {
+     frame::current()
+ }
++
++static TITLE_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++/// Records where the title's main image is mapped, for what reads the
++/// title's globals (the speedometer, `VICTORY_SPEEDOMETER`).
++pub fn title_image_mapped(base: usize) {
++    TITLE_IMAGE.store(base, std::sync::atomic::Ordering::Release);
++}
++
++/// Where the title's main image is mapped, once it is.
++#[cfg_attr(not(windows), allow(dead_code))]
++pub(crate) fn title_image() -> Option<usize> {
++    match TITLE_IMAGE.load(std::sync::atomic::Ordering::Acquire) {
++        0 => None,
++        base => Some(base),
++    }
++}
+ #[cfg(windows)]
+ pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_section_window, title_memory_view};
+ #[cfg(windows)]
+diff --git a/crates/victory-hle/src/runtime.rs b/crates/victory-hle/src/runtime.rs
+index b4f8dbe..d1e0e2b 100644
+--- a/crates/victory-hle/src/runtime.rs
++++ b/crates/victory-hle/src/runtime.rs
+@@ -10,6 +10,7 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+ /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
+ pub fn set_main_image(base: usize) {
+     MAIN_IMAGE_BASE.store(base, Ordering::Release);
++    victory_gpu::title_image_mapped(base);
+     crate::image_watch::start(base);
+ }
+ 
+-- 
+2.56.1
+

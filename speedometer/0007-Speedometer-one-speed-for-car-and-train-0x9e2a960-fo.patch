@@ -1,0 +1,67 @@
+From 35dc750b7664aebb18614e8a4738063b5680add2 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Sun, 29 Nov 2026 17:14:57 -0600
+Subject: [PATCH 07/12] Speedometer: one speed for car and train (+0x9e2a960,
+ followed a ridden train through two stops); the aboard byte gates both
+
+---
+ .../victory-gpu/src/host/panel/speedometer.rs | 29 +++++++++----------
+ 1 file changed, 13 insertions(+), 16 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index cfc8f0c..00be255 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -12,15 +12,17 @@
+ //! The values are the title's globals, at offsets in its main image found
+ //! with `VICTORY_MEMSCAN`, `tools/scan-live.py` and `tools/scan-record.py`
+ //! (2026-11-29):
+-//! - aboard any vehicle: a byte, 1 in a car and on a train, 0 on foot
+-//!   ([`ABOARD`]); it followed every get-in and get-out of a live watch;
+-//! - driving: a byte, 1 at a car's wheel, 0 on foot and on a train
+-//!   ([`DRIVING`]); it followed get-ins and get-outs in two launches;
+-//! - a train's speed, riding one: two floats holding the same value
+-//!   ([`TRAIN_SPEED`]): 8 rising to 16.7 as the train left, 16.5 cruising,
+-//!   about 0 at the next stop (run 15:51). Used whenever not driving;
+-//!   riding as a car's passenger is not tested;
+-//! - a driven car's speed: the float at [`SPEED`], 0 in every stop, 16 and
++//! - aboard a vehicle: a byte, 1 in a car and in a train's car, 0 on foot
++//!   ([`ABOARD`]); it followed every get-in and get-out of a live watch,
++//!   and in a later launch (Run D) went to 0 within a second of stepping
++//!   off a train onto the platform and back to 1 on boarding. Once it read
++//!   1 on foot at the start of a watch, maybe left from a car just left;
++//! - the speed, in a car or riding a train: the float at [`SPEED`]. On a
++//!   train (Run D) it rose to 17 as the train left, held 10 cruising and
++//!   read 0 at both of two stops. Floats near +0x71288f0 that looked like
++//!   a train's speed in run 15:51 are one direction of a train's velocity:
++//!   +0x71288f0 read 0 while the train ridden moved on (Run D). In a car:
++//!   0 in every stop, 16 and
+ //!   21 in two fast phases (run 15:51), and following the car in a later
+ //!   launch (Run C, 16:5x) as the length of the velocity in the three floats
+ //!   before it. Of the five floats that held the same value in run 15:51,
+@@ -50,11 +52,7 @@ use super::{GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
+ 
+ /// The aboard-a-vehicle byte, as an offset in the title's main image.
+ const ABOARD: usize = 0x856_87f7;
+-/// The at-a-car's-wheel byte.
+-const DRIVING: usize = 0x74e_1760;
+-/// A ridden train's speed (f32, metres a second).
+-const TRAIN_SPEED: [usize; 2] = [0x712_88f0, 0x712_8910];
+-/// A driven car's speed (f32, metres a second).
++/// The speed of the car or train the player is in (f32, metres a second).
+ const SPEED: [usize; 1] = [0x9e2_a960];
+ /// Faster than any vehicle: a value above it is not a speed.
+ const MAX_SPEED: f32 = 150.0;
+@@ -236,8 +234,7 @@ fn vehicle_speed() -> Option<f32> {
+     if read::<u8>(base + ABOARD)? != 1 {
+         return None;
+     }
+-    let speeds: &[usize] = if read::<u8>(base + DRIVING)? == 1 { &SPEED } else { &TRAIN_SPEED };
+-    median_speed(speeds.iter().filter_map(|&at| read::<f32>(base + at)))
++    median_speed(SPEED.iter().filter_map(|&at| read::<f32>(base + at)))
+ }
+ 
+ pub(super) struct Speedometer {
+-- 
+2.56.1
+
