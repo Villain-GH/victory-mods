@@ -34,4 +34,4 @@ Notes:
 - `0012` adds a brake/reverse flag in `gameinput.rs` so R shows only when going backward with brake held.
 - Speed readout matches the in-game speedometer on the mobility scooter.
 
-Known issue: the fuel gauge shows a gas gauge in electric cars (the engine byte is 6 there, not 4).
+Known issue: the fuel gauge sometimes shows a gas gauge in electric cars (the engine byte is 6 there, not 4).
