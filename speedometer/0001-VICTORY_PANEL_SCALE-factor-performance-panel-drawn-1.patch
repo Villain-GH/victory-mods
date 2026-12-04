@@ -1,4 +1,4 @@
-From 0d575e27f9ee7623d86c047c99a2c65b9fd891e2 Mon Sep 17 00:00:00 2001
+From 25ad09f9f63b0674cf695b49f65ad5118e824307 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sat, 28 Nov 2026 20:08:19 -0600
 Subject: [PATCH 01/12] VICTORY_PANEL_SCALE=<factor>: performance panel drawn
@@ -16,9 +16,7 @@ diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/
 index 43c7567..7ed5dea 100644
 --- a/crates/victory-gpu/src/host/panel.rs
 +++ b/crates/victory-gpu/src/host/panel.rs
-@@ -36,6 +36,21 @@ const MODE_HIDDEN: u8 = 0;
- const MODE_FULL: u8 = 1;
- const MODE_COMPACT: u8 = 2;
+@@ -38,2 +38,17 @@ const MODE_COMPACT: u8 = 2;
  
 +/// How much bigger than its layout the panel is drawn (`VICTORY_PANEL_SCALE=<factor>`,
 +/// 0.5 to 4; 1.5 when unset; 1 is the layout's own size). The text and boxes
@@ -36,11 +34,7 @@ index 43c7567..7ed5dea 100644
 +
 +/// The panel's layout size (before [`scale`]).
  const FULL_SIZE: (u32, u32) = (576, 212);
- const COMPACT_SIZE: (u32, u32) = (324, 52);
- const MARGIN_RIGHT: i32 = 12;
-@@ -357,8 +372,12 @@ struct Snapshot {
- }
- 
+@@ -359,4 +374,8 @@ struct Snapshot {
  struct GdiSurface {
 +    /// The layout's size, in the units the drawing uses.
      w: u32,
@@ -49,33 +43,21 @@ index 43c7567..7ed5dea 100644
 +    pw: u32,
 +    ph: u32,
      dc: HDC,
-     bmp: HBITMAP,
-     old_bmp: HGDIOBJ,
-@@ -408,7 +427,9 @@ fn make_font(height: i32, weight: i32, face: PCWSTR) -> HFONT {
- }
- 
+@@ -410,3 +429,5 @@ fn make_font(height: i32, weight: i32, face: PCWSTR) -> HFONT {
  impl GdiSurface {
 -    fn new(w: u32, h: u32) -> Option<Self> {
 +    /// A surface of layout size `w` x `h` drawn `scale` times bigger.
 +    fn new(w: u32, h: u32, scale: f32) -> Option<Self> {
 +        let (pw, ph) = ((w as f32 * scale).ceil() as u32, (h as f32 * scale).ceil() as u32);
          // SAFETY: self-contained GDI memory DC + top-down 32-bit BGRA DIB section.
-         unsafe {
-             let dc = CreateCompatibleDC(None);
-@@ -418,8 +439,8 @@ impl GdiSurface {
-             let bmi = BITMAPINFO {
-                 bmiHeader: BITMAPINFOHEADER {
+@@ -420,4 +441,4 @@ impl GdiSurface {
                      biSize: size_of::<BITMAPINFOHEADER>() as u32,
 -                    biWidth: w as i32,
 -                    biHeight: -(h as i32),
 +                    biWidth: pw as i32,
 +                    biHeight: -(ph as i32),
                      biPlanes: 1,
-                     biBitCount: 32,
-                     biCompression: BI_RGB.0,
-@@ -440,9 +461,17 @@ impl GdiSurface {
-             let font_bold = make_font(10, FW_BOLD.0 as i32, face);
-             let font_reg = make_font(10, FW_NORMAL.0 as i32, face);
+@@ -442,2 +463,8 @@ impl GdiSurface {
              let _ = SetBkMode(dc, TRANSPARENT);
 +            // Everything drawn in layout units, scaled to the bitmap.
 +            if scale != 1.0 {
@@ -84,16 +66,12 @@ index 43c7567..7ed5dea 100644
 +                let _ = SetWorldTransform(dc, &xf);
 +            }
              Some(Self {
-                 w,
+@@ -445,2 +472,4 @@ impl GdiSurface {
                  h,
 +                pw,
 +                ph,
                  dc,
-                 bmp,
-                 old_bmp,
-@@ -676,10 +705,10 @@ impl GdiSurface {
-     }
- 
+@@ -678,6 +707,6 @@ impl GdiSurface {
      fn copy_to_upload(&self, dst: *mut u8, pitch: usize) {
 -        let row_bytes = (self.w as usize) * 4;
 -        // SAFETY: `self.bits` is a top-down `w * h * 4` BGRA DIB and `dst` is `pitch * h`.
@@ -103,18 +81,12 @@ index 43c7567..7ed5dea 100644
 -            for y in 0..self.h as usize {
 +            for y in 0..self.ph as usize {
                  std::ptr::copy_nonoverlapping(self.bits.add(y * row_bytes), dst.add(y * pitch), row_bytes);
-             }
-         }
-@@ -730,7 +759,8 @@ unsafe impl Send for GpuHud {}
- impl GpuHud {
-     fn new(host: &Host, format: DXGI_FORMAT, mode: u8) -> Option<Self> {
+@@ -732,3 +761,4 @@ impl GpuHud {
          let (w, h) = if mode == MODE_COMPACT { COMPACT_SIZE } else { FULL_SIZE };
 -        let gdi = GdiSurface::new(w, h)?;
 +        let gdi = GdiSurface::new(w, h, scale())?;
 +        let (w, h) = (gdi.pw, gdi.ph);
          let vs = compile_shader(s!("vs"), s!("vs_5_1")).ok()?;
-         let ps = compile_shader(s!("ps"), s!("ps_5_1")).ok()?;
-         let pitch = (w * 4).next_multiple_of(256);
 -- 
 2.56.1
 

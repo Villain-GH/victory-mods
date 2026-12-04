@@ -1,4 +1,4 @@
-From 8168be63d4957ceea3544c57f27003ce97b3bdb0 Mon Sep 17 00:00:00 2001
+From cab3f02edbccf3c2a8ae5475faa52778e27fc499 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sun, 29 Nov 2026 16:46:16 -0600
 Subject: [PATCH 05/12] Speedometer: a driven car's speed from the one global
@@ -13,9 +13,7 @@ diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-g
 index dc81cc4..95c0471 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -20,13 +20,15 @@
- //!   ([`TRAIN_SPEED`]): 8 rising to 16.7 as the train left, 16.5 cruising,
- //!   about 0 at the next stop (run 15:51). Used whenever not driving;
+@@ -22,9 +22,11 @@
  //!   riding as a car's passenger is not tested;
 -//! - a driven car's speed: five floats that hold the same value ([`SPEED`]): 0 in every
 -//!   stop, 16 and 21 in two fast phases (run 15:51). The median of those
@@ -34,11 +32,7 @@ index dc81cc4..95c0471 100644
 +//!   found in an earlier launch (+0x9589568) did not follow the speed in a
 +//!   later one.
  //!
- //! The offsets are for this build of the title. Values that cannot be read
- //! or a flag other than 1 hide the speedometer. Read through the kernel
-@@ -52,9 +54,8 @@ const ABOARD: usize = 0x856_87f7;
- const DRIVING: usize = 0x74e_1760;
- /// A ridden train's speed (f32, metres a second).
+@@ -54,5 +56,4 @@ const DRIVING: usize = 0x74e_1760;
  const TRAIN_SPEED: [usize; 2] = [0x712_88f0, 0x712_8910];
 -/// The vehicle's speed (f32, metres a second): offsets in the image that
 -/// held the same value.
@@ -46,8 +40,6 @@ index dc81cc4..95c0471 100644
 +/// A driven car's speed (f32, metres a second).
 +const SPEED: [usize; 1] = [0x9e2_a960];
  /// Faster than any vehicle: a value above it is not a speed.
- const MAX_SPEED: f32 = 150.0;
- 
 -- 
 2.56.1
 

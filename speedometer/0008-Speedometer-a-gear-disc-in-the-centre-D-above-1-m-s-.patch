@@ -1,4 +1,4 @@
-From 4f504c55fa29361e3e5c0bd72b83f7fbeaa9400d Mon Sep 17 00:00:00 2001
+From 318109e290e801e878a0dbc1bd7808b7cb1b7150 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sun, 29 Nov 2026 17:43:30 -0600
 Subject: [PATCH 08/12] Speedometer: a gear disc in the centre, D above 1 m/s
@@ -15,9 +15,7 @@ diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-g
 index 00be255..3d38072 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -70,6 +70,12 @@ const SWEEP_DEG: f32 = 270.0;
- /// The dial's radius and the tick numbers' radius, as parts of half the size.
- const RADIUS: f32 = 0.96;
+@@ -72,2 +72,8 @@ const RADIUS: f32 = 0.96;
  const LABEL_RADIUS: f32 = 0.56;
 +/// The gear disc in the dial's centre, as a part of the dial's radius; the
 +/// shader uses the same number.
@@ -26,11 +24,7 @@ index 00be255..3d38072 100644
 +/// read is a length, never below 0, so R (reversing) is not told apart yet.
 +const MOVING: f32 = 1.0;
  /// How much of the way to the read speed the needle moves each frame.
- const NEEDLE_EASE: f32 = 0.25;
- 
-@@ -140,9 +146,11 @@ float4 ps(V v) : SV_Target {
-     over(acc, float3(0.92, 0.94, 0.97), tick * (major ? 1.0 : 0.55));
- 
+@@ -142,5 +148,7 @@ float4 ps(V v) : SV_Target {
      // The numbers (painted by GDI on black: brightness is coverage).
 +    // Inside the gear disc they are the gear's letter, drawn black on it below.
 +    float gear_r = R * 0.16;
@@ -39,11 +33,7 @@ index 00be255..3d38072 100644
 -    if (la > 0.0) over(acc, tx.rgb / la, la);
 +    if (la > 0.0 && r > gear_r) over(acc, tx.rgb / la, la);
  
-     // The needle, tapering to its tip, and its hub.
-     float na = START + SWEEP * saturate(fill);
-@@ -152,8 +160,9 @@ float4 ps(V v) : SV_Target {
-     float half_w = lerp(R * 0.032, R * 0.006, saturate(along / (R * 0.80)));
-     float needle = inside(across, half_w) * step(-R * 0.14, along) * inside(along, R * 0.80);
+@@ -154,4 +162,5 @@ float4 ps(V v) : SV_Target {
      over(acc, float3(1.0, 0.38, 0.16), needle);
 -    over(acc, float3(0.86, 0.88, 0.92), inside(r, R * 0.065));
 -    over(acc, float3(0.10, 0.11, 0.14), inside(r, R * 0.03));
@@ -51,11 +41,7 @@ index 00be255..3d38072 100644
 +    over(acc, float3(0.95, 0.96, 0.98), inside(r, gear_r));
 +    if (r <= gear_r) over(acc, float3(0.0, 0.0, 0.0), la);
  
-     if (acc.a <= 0.002) discard;
-     return acc;
-@@ -240,10 +249,10 @@ fn vehicle_speed() -> Option<f32> {
- pub(super) struct Speedometer {
-     gpu: Option<GpuHud>,
+@@ -242,6 +251,6 @@ pub(super) struct Speedometer {
      failed: bool,
 -    painted: Option<u32>,
 +    painted: Option<(u32, char)>,
@@ -65,11 +51,7 @@ index 00be255..3d38072 100644
 +    /// Big digits, units, tick numbers, the gear's letter.
 +    fonts: Option<[HFONT; 4]>,
  }
- 
- impl Drop for Speedometer {
-@@ -275,9 +284,10 @@ impl Speedometer {
-         Speedometer { gpu: None, failed: false, painted: None, needle: 0.0, fonts: None }
-     }
+@@ -277,5 +286,6 @@ impl Speedometer {
  
 -    /// The numbers: tick labels round the dial, the speed and its units in
 -    /// the open bottom of the dial. Black is "nothing" to the shader.
@@ -79,11 +61,7 @@ index 00be255..3d38072 100644
 +    /// is "nothing" to the shader.
 +    fn paint(gdi: &GdiSurface, [big, small, label, gear_font]: [HFONT; 4], value: u32, gear: char, units: Units) {
          gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, rgb(0, 0, 0));
-         let (cx, cy) = (gdi.w as f32 / 2.0, gdi.h as f32 / 2.0);
-         let half = cx.min(cy) * RADIUS;
-@@ -287,7 +297,10 @@ impl Speedometer {
-             let (x, y) = (cx + a.cos() * half * LABEL_RADIUS, cy + a.sin() * half * LABEL_RADIUS);
-             centred(gdi, label, x.round() as i32, (y - 5.0).round() as i32, &n.to_string(), COL_LABEL);
+@@ -289,3 +299,6 @@ impl Speedometer {
          }
 -        let digits_y = (cy + half * 0.11).round() as i32;
 +        // Centred on the disc: the font's cell is about its height.
@@ -91,19 +69,11 @@ index 00be255..3d38072 100644
 +        // Below the gear disc, the units below the digits' cell.
 +        let digits_y = (cy + half * (GEAR_RADIUS + 0.07)).round() as i32;
          centred(gdi, big, cx as i32, digits_y, &value.to_string(), COL_WHITE);
-         centred(gdi, small, cx as i32, digits_y + 36, units.label(), COL_UNITS);
-     }
-@@ -320,6 +333,7 @@ impl Speedometer {
-                 make_font(30, FW_BOLD.0 as i32, face),
-                 make_font(10, FW_BOLD.0 as i32, face),
+@@ -322,2 +335,3 @@ impl Speedometer {
                  make_font(9, FW_BOLD.0 as i32, face),
 +                make_font(15, FW_BOLD.0 as i32, face),
              ]
-         });
-         if self.gpu.as_ref().is_none_or(|g| g.format != format) {
-@@ -333,9 +347,10 @@ impl Speedometer {
-         }
-         let Some(gpu) = &mut self.gpu else { return };
+@@ -335,5 +349,6 @@ impl Speedometer {
          let value = shown.round() as u32;
 -        if self.painted != Some(value) || !gpu.initialized {
 -            gpu.repaint(|gdi| Self::paint(gdi, fonts, value, units));
@@ -113,8 +83,6 @@ index 00be255..3d38072 100644
 +            gpu.repaint(|gdi| Self::paint(gdi, fonts, value, gear, units));
 +            self.painted = Some((value, gear));
          }
-         let draw_w = gpu.w.min(width.saturating_sub(MARGIN_RIGHT as u32 * 2).max(1));
-         let draw_h = gpu.h.min(height.saturating_sub(MARGIN_BOTTOM as u32 * 2).max(1));
 diff --git a/tools/scan-int.py b/tools/scan-int.py
 new file mode 100644
 index 0000000..9f9f297

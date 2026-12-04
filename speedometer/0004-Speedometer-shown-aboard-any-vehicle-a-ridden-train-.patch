@@ -1,4 +1,4 @@
-From 715332706f952259b8f0c5cbf1b369e7e8706838 Mon Sep 17 00:00:00 2001
+From fd9143e6a90c471042cdab279ec4f1d97e4f4ff9 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sun, 29 Nov 2026 16:11:14 -0600
 Subject: [PATCH 04/12] Speedometer: shown aboard any vehicle; a ridden train's
@@ -14,9 +14,7 @@ diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-g
 index 61e5c3b..dc81cc4 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -9,11 +9,18 @@
- //! TrueType text painted by GDI into the HUD surface, repainted only when the
- //! shown speed changes.
+@@ -11,7 +11,14 @@
  //!
 -//! Both values are the title's globals, at offsets in its main image found
 -//! with `VICTORY_MEMSCAN` and `tools/scan-live.py` (2026-11-29):
@@ -36,11 +34,7 @@ index 61e5c3b..dc81cc4 100644
 +//!   riding as a car's passenger is not tested;
 +//! - a driven car's speed: five floats that hold the same value ([`SPEED`]): 0 in every
  //!   stop, 16 and 21 in two fast phases (run 15:51). The median of those
- //!   that read as a plausible speed is shown, so one of them moving or
- //!   meaning something else in another launch does not make the speed
-@@ -39,8 +46,12 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
- 
- use super::{GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
+@@ -41,4 +48,8 @@ use super::{GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
  
 -/// The in-a-vehicle byte, as an offset in the title's main image.
 -const IN_VEHICLE: usize = 0x74e_1760;
@@ -51,11 +45,7 @@ index 61e5c3b..dc81cc4 100644
 +/// A ridden train's speed (f32, metres a second).
 +const TRAIN_SPEED: [usize; 2] = [0x712_88f0, 0x712_8910];
  /// The vehicle's speed (f32, metres a second): offsets in the image that
- /// held the same value.
- const SPEED: [usize; 5] = [0x958_b928, 0x9e2_a960, 0x9ef_3e2c, 0x9ef_3e5c, 0x9ef_436c];
-@@ -218,13 +229,14 @@ fn median_speed(readings: impl IntoIterator<Item = f32>) -> Option<f32> {
-     Some(v[v.len() / 2])
- }
+@@ -220,9 +231,10 @@ fn median_speed(readings: impl IntoIterator<Item = f32>) -> Option<f32> {
  
 -/// The vehicle's speed in metres a second, when the player is in a vehicle.
 +/// The vehicle's speed in metres a second, when the player is aboard one.
@@ -69,8 +59,6 @@ index 61e5c3b..dc81cc4 100644
 +    let speeds: &[usize] = if read::<u8>(base + DRIVING)? == 1 { &SPEED } else { &TRAIN_SPEED };
 +    median_speed(speeds.iter().filter_map(|&at| read::<f32>(base + at)))
  }
- 
- pub(super) struct Speedometer {
 diff --git a/tools/scan-record.py b/tools/scan-record.py
 new file mode 100644
 index 0000000..5cf55f1

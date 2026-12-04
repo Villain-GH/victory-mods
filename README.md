@@ -1,13 +1,15 @@
 # victory-mods
 
-Two drop-in patch sets for the VIctory Linux fork (coasting-villain). Base: `villain` at `2d74bc1a0129e8b3108e8a7d4e3708941a1df05b`. GPL-3.0 like the fork.
+Two drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 like the fork.
 
-Apply from the fork's source root:
+Apply from the fork's source root, on any branch of the fork:
 
-    git am first-person/*.patch
-    git am speedometer/*.patch
+    /path/to/victory-mods/apply.sh                 # both sets
+    /path/to/victory-mods/apply.sh first-person    # or: speedometer
 
-Each set applies on its own; both together also apply. Build as usual (`./build.sh`).
+Each set applies on its own; both together also apply. The script skips a set the branch already has, skips the speedometer's `VICTORY_PANEL_SCALE` patch if the branch already has the panel scale, and uses `git am -3`. If a set does not apply it aborts and leaves the tree as it was. Build as usual (`./build.sh`).
+
+Checked with `git am` and `cargo check` on `villain` (`2d74bc1`), `upstream-base`, `stack/play`, `exp/panel-scale`; not gameplay-tested on any but `villain`. The patches carry one line of context, so they tolerate drift in the surrounding code. Plain `git am first-person/*.patch speedometer/*.patch` works on `villain` itself.
 
 ## first-person
 

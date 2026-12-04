@@ -1,4 +1,4 @@
-From 674f4228a74c81d9b2719e5beb73905797ab2b0c Mon Sep 17 00:00:00 2001
+From e187df0c73959519de60838391ae96a1f27ff530 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Mon, 30 Nov 2026 10:45:17 -0600
 Subject: [PATCH] First person as View's fourth step by the title's own toggle
@@ -27,9 +27,7 @@ diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
 index fb9a490..dbab068 100644
 --- a/apps/victory/src/run.rs
 +++ b/apps/victory/src/run.rs
-@@ -248,6 +248,14 @@ pub fn run(
-         // SAFETY: the image stays mapped and nothing of it has run yet.
-         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+@@ -250,2 +250,10 @@ pub fn run(
      }
 +    // First person as a fourth View step (VICTORY_FIRST_PERSON=1; off: the
 +    // title is not touched).
@@ -40,30 +38,20 @@ index fb9a490..dbab068 100644
 +        unsafe { victory_loader::first_person::apply_asked(image.base(), size) };
 +    }
      if !execute {
-         println!("not executing (pass --execute to start the title)");
-         return Ok(());
 diff --git a/crates/victory-loader/src/descriptor_sites.rs b/crates/victory-loader/src/descriptor_sites.rs
 index 083808e..d604ab2 100644
 --- a/crates/victory-loader/src/descriptor_sites.rs
 +++ b/crates/victory-loader/src/descriptor_sites.rs
-@@ -272,7 +272,7 @@ fn copy_128_stub(at: usize, to: usize, marks: usize, len: usize) -> Option<Vec<u
- ///
- /// # Safety
+@@ -274,3 +274,3 @@ fn copy_128_stub(at: usize, to: usize, marks: usize, len: usize) -> Option<Vec<u
  /// `at..at + len` is the title's code, which nothing runs yet.
 -unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
 +pub(crate) unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
      use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
-     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-@@ -292,7 +292,7 @@ unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
- 
- /// Room for code near `at`, `room` the place found before and what is used of
+@@ -294,3 +294,3 @@ unsafe fn write_code(at: usize, bytes: &[u8], len: usize) -> bool {
  /// it: `body` is put there; where.
 -fn place_for(at: usize, body: &[u8], room: &mut Option<(usize, usize)>) -> Option<usize> {
 +pub(crate) fn place_for(at: usize, body: &[u8], room: &mut Option<(usize, usize)>) -> Option<usize> {
      if room.is_none() {
-         *room = crate::console_insn::near(at).map(|place| (place, 0));
-     }
 diff --git a/crates/victory-loader/src/first_person.rs b/crates/victory-loader/src/first_person.rs
 new file mode 100644
 index 0000000..f9770e3
@@ -489,15 +477,11 @@ diff --git a/crates/victory-loader/src/lib.rs b/crates/victory-loader/src/lib.rs
 index e33bb9f..7a94fbe 100644
 --- a/crates/victory-loader/src/lib.rs
 +++ b/crates/victory-loader/src/lib.rs
-@@ -26,6 +26,8 @@ mod console_insn;
- mod crash;
- #[cfg(windows)]
+@@ -28,2 +28,4 @@ mod crash;
  pub mod descriptor_sites;
 +#[cfg(windows)]
 +pub mod first_person;
  pub mod frame_rate;
- pub mod keyboard_events;
- pub mod prepare;
 -- 
 2.56.1
 

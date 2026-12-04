@@ -1,4 +1,4 @@
-From c16a9bb7e8528ea3035b318e0b610567a786ad1c Mon Sep 17 00:00:00 2001
+From 9d461ccba74e6d3f8b56b551cecbf9e864e1806b Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sun, 29 Nov 2026 20:05:38 -0600
 Subject: [PATCH 11/12] speedometer: fuel and battery gauge
@@ -23,24 +23,18 @@ diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-g
 index e160076..59aa42a 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -38,11 +38,12 @@
- 
- use std::sync::OnceLock;
+@@ -40,3 +40,3 @@ use std::sync::OnceLock;
  
 -use windows::Win32::Foundation::{COLORREF, RECT};
 +use windows::Win32::Foundation::{COLORREF, POINT, RECT};
  use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
- use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+@@ -44,3 +44,4 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
  use windows::Win32::Graphics::Gdi::{
 -    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteObject, DrawTextW, FW_BOLD, HFONT, SelectObject, SetTextColor,
 +    CreateSolidBrush, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_TOP, DeleteObject, DrawTextW, FW_BOLD, GetStockObject, HFONT, NULL_PEN,
 +    Polygon, SelectObject, SetTextColor,
  };
- use windows::core::w;
- use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-@@ -59,16 +60,35 @@ const SPEED: [usize; 1] = [0x9e2_a960];
- /// back to 1 after (Run F, 18:14). No byte that says the car has NOS was
- /// found, so the gauge shows once this is above 0 aboard ([`Speedometer`]).
+@@ -61,2 +62,18 @@ const SPEED: [usize; 1] = [0x9e2_a960];
  const NOS: usize = 0x74d_fc8c;
 +/// The fuel or battery left in the vehicle driven (f32, 1 full, 0 empty),
 +/// beside [`NOS`]: falls only while the car moves, faster the faster it
@@ -59,24 +53,16 @@ index e160076..59aa42a 100644
 +/// passenger is at no wheel).
 +const AT_WHEEL: usize = 0x74e_1760;
  /// Faster than any vehicle: a value above it is not a speed.
- const MAX_SPEED: f32 = 150.0;
- 
- /// Tells this HUD apart from the panel's two (`GpuHud::mode`).
- const MODE_SPEEDOMETER: u8 = 3;
+@@ -67,2 +84,3 @@ const MODE_SPEEDOMETER: u8 = 3;
  const MODE_NOS: u8 = 4;
 +const MODE_FUEL: u8 = 5;
  /// The NOS gauge's size, and the gap between it and the speedometer.
- const NOS_SIZE: (u32, u32) = (92, 92);
- const NOS_GAP: i32 = 10;
+@@ -71,2 +89,4 @@ const NOS_GAP: i32 = 10;
  const COL_NOS: COLORREF = rgb(120, 190, 255);
 +const COL_FUEL: COLORREF = rgb(255, 196, 92);
 +const COL_CHARGE: COLORREF = rgb(110, 235, 140);
  /// The layout size (before the panel's scale).
- const SIZE: (u32, u32) = (156, 156);
- const MARGIN_BOTTOM: i32 = 20;
-@@ -187,12 +207,13 @@ float4 ps(V v) : SV_Target {
- }
- "#;
+@@ -189,8 +209,9 @@ float4 ps(V v) : SV_Target {
  
 -/// The NOS gauge: a smaller smoked disc whose ring is lit blue to the NOS
 -/// left (`fill`), over the same sweep as the speedometer's scale, with the
@@ -90,11 +76,7 @@ index e160076..59aa42a 100644
 -cbuffer Gauge : register(b0) { float2 size; float fill; float unused; };
 +cbuffer Gauge : register(b0) { float2 size; float fill; float kind; };
  Texture2D<float4> labels : register(t0);
- SamplerState samp : register(s0);
- 
-@@ -233,7 +254,10 @@ float4 ps(V v) : SV_Target {
-     th = th - floor(th / (2.0 * PI)) * 2.0 * PI;
-     float t = th / SWEEP;
+@@ -235,3 +256,6 @@ float4 ps(V v) : SV_Target {
      float ring = inside(abs(r - R * 0.78), R * 0.09) * step(t, 1.0);
 -    float3 lit = lerp(float3(0.20, 0.45, 1.0), float3(0.55, 0.85, 1.0), t);
 +    float3 lit = kind < 0.5
@@ -102,11 +84,7 @@ index e160076..59aa42a 100644
 +        : (t < 0.5 ? lerp(float3(0.95, 0.20, 0.15), float3(1.0, 0.75, 0.20), t * 2.0)
 +                   : lerp(float3(1.0, 0.75, 0.20), float3(0.30, 0.90, 0.40), t * 2.0 - 1.0));
      over(acc, t <= fill ? lit : float3(0.17, 0.19, 0.25), ring);
- 
-     float4 tx = labels.SampleLevel(samp, v.uv, 0);
-@@ -357,6 +381,13 @@ pub(super) struct Speedometer {
-     nos_failed: bool,
-     nos_seen: bool,
+@@ -359,2 +383,9 @@ pub(super) struct Speedometer {
      nos_painted: Option<u32>,
 +    /// The fuel gauge, while at a car's wheel.
 +    fuel_gpu: Option<GpuHud>,
@@ -116,11 +94,7 @@ index e160076..59aa42a 100644
 +    fuel_start: Option<f32>,
 +    fuel_seen: bool,
  }
- 
- impl Drop for Speedometer {
-@@ -371,6 +402,34 @@ impl Drop for Speedometer {
- // SAFETY: owned by `Panel`, used only under the presenter lock, like `GpuHud`.
- unsafe impl Send for Speedometer {}
+@@ -373,2 +404,30 @@ unsafe impl Send for Speedometer {}
  
 +/// A fuel pump, centred on `cx`, ending above `cy`: body with a window
 +/// (black: see-through), base, hose and nozzle.
@@ -151,11 +125,7 @@ index e160076..59aa42a 100644
 +}
 +
  /// `s` centred on `x`, from `y` down, in layout units.
- fn centred(gdi: &GdiSurface, font: HFONT, x: i32, y: i32, s: &str, col: COLORREF) {
-     let mut wide: Vec<u16> = s.encode_utf16().collect();
-@@ -395,6 +454,11 @@ impl Speedometer {
-             nos_failed: false,
-             nos_seen: false,
+@@ -397,2 +456,7 @@ impl Speedometer {
              nos_painted: None,
 +            fuel_gpu: None,
 +            fuel_failed: false,
@@ -163,20 +133,12 @@ index e160076..59aa42a 100644
 +            fuel_start: None,
 +            fuel_seen: false,
          }
-     }
- 
-@@ -436,6 +500,8 @@ impl Speedometer {
-         let Some(speed) = vehicle_speed() else {
-             self.needle = 0.0;
+@@ -438,2 +502,4 @@ impl Speedometer {
              self.nos_seen = false;
 +            self.fuel_start = None;
 +            self.fuel_seen = false;
              return;
-         };
-         let shown = speed * units.per_metre_a_second();
-@@ -474,7 +540,54 @@ impl Speedometer {
-         let (top, step) = units.scale();
-         let fill = (self.needle / top as f32).clamp(0.0, 1.0);
+@@ -476,3 +542,50 @@ impl Speedometer {
          gpu.composite(host, list, back, (x, y), (draw_w, draw_h), &[draw_w as f32, draw_h as f32, fill, (top / step) as f32]);
 -        self.draw_nos(host, list, back, (x, y + draw_h as i32), format, fonts[1]);
 +        let left = self.draw_fuel(host, list, back, (x, y + draw_h as i32), format, fonts[1]);
@@ -228,8 +190,6 @@ index e160076..59aa42a 100644
 +        gpu.composite(host, list, back, (x, y), (gpu.w, gpu.h), &[gpu.w as f32, gpu.h as f32, level, 1.0]);
 +        x
      }
- 
-     /// The NOS gauge, left of the speedometer at `(left, bottom)` (its
 diff --git a/tools/scan-car.py b/tools/scan-car.py
 new file mode 100644
 index 0000000..002605f
@@ -459,36 +419,22 @@ diff --git a/tools/scan-live.py b/tools/scan-live.py
 index 2f52d28..f746be6 100644
 --- a/tools/scan-live.py
 +++ b/tools/scan-live.py
-@@ -10,6 +10,9 @@ PHASE is SECONDS:COND:CUE, e.g. 10:zero:"Stay STOPPED". COND is
-     zero    |v| < 0.3 every sample of the phase (after its first 2 s)
-     fast    |v| > 4 every sample (after its first 4 s)
+@@ -12,2 +12,5 @@ PHASE is SECONDS:COND:CUE, e.g. 10:zero:"Stay STOPPED". COND is
      any     no condition
 +    fall    0 < v <= 10000, never above the sample before, lower at the end
 +            (by at least 1e-4 of the phase's first sample)
 +    steady  the same as the phase's first sample every sample
  The cue is shown with notify-send and a sound at the phase's start. OUT.txt
- gets the addresses left (hex), with the mean of each phase.
- """
-@@ -42,7 +45,7 @@ def read_all(mem, spans):
- 
- 
+@@ -44,3 +47,3 @@ def read_all(mem, spans):
  def cue(text, sound):
 -    subprocess.Popen(["notify-send", "-e", "-t", "4000", "VIctory speed test", text])
 +    subprocess.Popen(["notify-send", "-e", "-t", "4000", "VIctory scan", text])
      subprocess.Popen(["paplay", SOUND.format(sound)])
- 
- 
-@@ -61,6 +64,7 @@ def main():
-         cue(text, "bell" if cond == "zero" else "message-new-instant")
-         start = time.time()
+@@ -63,2 +66,3 @@ def main():
          total, n = np.zeros(addrs.shape, np.float64), 0
 +        first = prev = None
          while time.time() - start < secs:
-             v = read_all(mem, spans)
-             with np.errstate(invalid="ignore"):
-@@ -70,9 +74,21 @@ def main():
-                     keep &= ok & (np.abs(v) < 0.3)
-                 elif cond == "fast" and age > 4:
+@@ -72,2 +76,11 @@ def main():
                      keep &= ok & (np.abs(v) > 4) & (np.abs(v) < 150)
 +                elif cond == "fall":
 +                    keep &= ok & (v > 0) & (v <= 10000)
@@ -500,14 +446,12 @@ index 2f52d28..f746be6 100644
 +                first = v.copy()
 +            prev = v.copy()
              total += np.where(ok, v, 0)
-             n += 1
+@@ -75,2 +88,5 @@ def main():
              time.sleep(max(0.0, 0.5 - (time.time() - start) % 0.5))
 +        if cond == "fall" and first is not None:
 +            with np.errstate(invalid="ignore"):
 +                keep &= prev < first - np.abs(first) * 1e-4
          means.append(total / max(n, 1))
-         print(f"phase {k + 1} ({cond}, {secs:.0f} s): {int(keep.sum())} addresses left", flush=True)
-     cue("done", "complete")
 diff --git a/tools/scan-snap.py b/tools/scan-snap.py
 new file mode 100644
 index 0000000..6875ca4

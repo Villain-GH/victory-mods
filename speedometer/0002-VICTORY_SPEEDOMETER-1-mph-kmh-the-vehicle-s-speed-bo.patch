@@ -1,4 +1,4 @@
-From 6e75371e9998174e7b076aeb65202d389d353d56 Mon Sep 17 00:00:00 2001
+From 79f2b6753a8fa3d50197affa801ba48b79a8d9c7 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sun, 29 Nov 2026 15:51:00 -0600
 Subject: [PATCH 02/12] VICTORY_SPEEDOMETER=1|mph|kmh: the vehicle's speed
@@ -14,41 +14,27 @@ Subject: [PATCH 02/12] VICTORY_SPEEDOMETER=1|mph|kmh: the vehicle's speed
  create mode 100644 crates/victory-gpu/src/host/panel/speedometer.rs
 
 diff --git a/crates/victory-gpu/src/host/panel.rs b/crates/victory-gpu/src/host/panel.rs
-index 7ed5dea..70f7a9c 100644
+index 7ed5dea..c05f975 100644
 --- a/crates/victory-gpu/src/host/panel.rs
 +++ b/crates/victory-gpu/src/host/panel.rs
-@@ -26,6 +26,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
- 
- use super::{Host, HostList, transition};
+@@ -28,2 +28,4 @@ use super::{Host, HostList, transition};
  
 +mod speedometer;
 +
  const EVERY: Duration = Duration::from_millis(250);
- const GRAPH_BARS: usize = 110;
- const WINDOW_SAMPLES: usize = 240;
-@@ -502,7 +504,7 @@ impl GdiSurface {
-         unsafe {
-             let _ = SelectObject(self.dc, font.into());
+@@ -504,3 +506,3 @@ impl GdiSurface {
              let _ = SetTextColor(self.dc, col);
 -            let mut r = RECT { left: x, top: y, right: x + max_w, bottom: y + 20 };
 +            let mut r = RECT { left: x, top: y, right: x + max_w, bottom: (self.h as i32).max(y + 20) };
              DrawTextW(
-                 self.dc,
-                 &mut wide,
-@@ -757,8 +759,8 @@ struct GpuHud {
- unsafe impl Send for GpuHud {}
- 
+@@ -759,4 +761,4 @@ unsafe impl Send for GpuHud {}
  impl GpuHud {
 -    fn new(host: &Host, format: DXGI_FORMAT, mode: u8) -> Option<Self> {
 -        let (w, h) = if mode == MODE_COMPACT { COMPACT_SIZE } else { FULL_SIZE };
 +    /// A HUD of layout size `(w, h)`; `mode` tells HUDs of one drawer apart.
 +    fn new(host: &Host, format: DXGI_FORMAT, mode: u8, (w, h): (u32, u32)) -> Option<Self> {
          let gdi = GdiSurface::new(w, h, scale())?;
-         let (w, h) = (gdi.pw, gdi.ph);
-         let vs = compile_shader(s!("vs"), s!("vs_5_1")).ok()?;
-@@ -860,11 +862,98 @@ impl GpuHud {
-     }
- 
+@@ -862,3 +864,9 @@ impl GpuHud {
      fn update(&mut self, snapshot: &Snapshot) {
 -        self.gdi.paint(snapshot, self.mode);
 +        let mode = self.mode;
@@ -59,8 +45,7 @@ index 7ed5dea..70f7a9c 100644
 +    fn repaint(&mut self, paint: impl FnOnce(&GdiSurface)) {
 +        paint(&self.gdi);
          self.turn = (self.turn + 1) % UPLOADS;
-         self.gdi.copy_to_upload(self.uploads[self.turn].1, self.pitch as usize);
-         self.fresh = true;
+@@ -867,2 +875,83 @@ impl GpuHud {
      }
 +
 +    /// Blends the HUD onto `back` (in COPY_DEST, left so) at `(x, y)`,
@@ -144,45 +129,25 @@ index 7ed5dea..70f7a9c 100644
 +        }
 +    }
  }
- 
- pub(super) struct Panel {
-@@ -885,6 +974,7 @@ pub(super) struct Panel {
+@@ -885,2 +974,3 @@ pub(super) struct Panel {
      gpu: Option<GpuHud>,
-     failed: bool,
-     bench: Bench,
 +    speedometer: speedometer::Speedometer,
- }
- 
- impl Panel {
-@@ -908,6 +998,7 @@ impl Panel {
+     failed: bool,
+@@ -908,2 +998,3 @@ impl Panel {
              gpu: None,
-             failed: false,
-             bench: Bench::new(now),
 +            speedometer: speedometer::Speedometer::new(),
-         }
-     }
- 
-@@ -1054,6 +1145,7 @@ impl Panel {
-         format: DXGI_FORMAT,
-     ) {
+             failed: false,
+@@ -1056,2 +1147,3 @@ impl Panel {
          self.output_size = [width, height];
 +        self.speedometer.draw(host, list, back, (width, height), format);
          let mode = mode_cell().load(Ordering::Relaxed);
-         if mode == MODE_HIDDEN || self.failed {
-             return;
-@@ -1067,7 +1159,8 @@ impl Panel {
- 
-         if self.gpu.as_ref().is_none_or(|g| (g.format, g.mode) != (format, mode)) {
+@@ -1069,3 +1161,4 @@ impl Panel {
              std::mem::forget(self.gpu.take());
 -            self.gpu = GpuHud::new(host, format, mode);
 +            let size = if mode == MODE_COMPACT { COMPACT_SIZE } else { FULL_SIZE };
 +            self.gpu = GpuHud::new(host, format, mode, size);
              self.failed = self.gpu.is_none();
-             self.changed = true;
-         }
-@@ -1081,82 +1174,7 @@ impl Panel {
-         let x = (width as i32 - draw_w as i32 - MARGIN_RIGHT).max(0);
-         let y = MARGIN_TOP.min(height.saturating_sub(draw_h) as i32);
+@@ -1083,78 +1176,3 @@ impl Panel {
  
 -        let cmd = &list.list;
 -        // SAFETY: open command list, live backbuffer in COPY_DEST, live HUD resources.
@@ -262,8 +227,6 @@ index 7ed5dea..70f7a9c 100644
 -        }
 +        gpu.composite(host, list, back, (x, y), (draw_w, draw_h));
          self.cost += began.elapsed();
-     }
- }
 diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
 new file mode 100644
 index 0000000..6c59155
@@ -456,9 +419,7 @@ diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
 index 8513c57..dfdc42f 100644
 --- a/crates/victory-gpu/src/lib.rs
 +++ b/crates/victory-gpu/src/lib.rs
-@@ -145,6 +145,23 @@ pub fn frame_phase() -> u32 {
- pub fn frames_begun() -> u64 {
-     frame::current()
+@@ -147,2 +147,19 @@ pub fn frames_begun() -> u64 {
  }
 +
 +static TITLE_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -478,20 +439,14 @@ index 8513c57..dfdc42f 100644
 +    }
 +}
  #[cfg(windows)]
- pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_section_window, title_memory_view};
- #[cfg(windows)]
 diff --git a/crates/victory-hle/src/runtime.rs b/crates/victory-hle/src/runtime.rs
 index b4f8dbe..d1e0e2b 100644
 --- a/crates/victory-hle/src/runtime.rs
 +++ b/crates/victory-hle/src/runtime.rs
-@@ -10,6 +10,7 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
- /// `GetModuleHandle(NULL)` and friends to return this, not our own exe.
- pub fn set_main_image(base: usize) {
+@@ -12,2 +12,3 @@ pub fn set_main_image(base: usize) {
      MAIN_IMAGE_BASE.store(base, Ordering::Release);
 +    victory_gpu::title_image_mapped(base);
      crate::image_watch::start(base);
- }
- 
 -- 
 2.56.1
 

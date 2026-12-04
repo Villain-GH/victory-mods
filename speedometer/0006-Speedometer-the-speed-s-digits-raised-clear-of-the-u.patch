@@ -1,4 +1,4 @@
-From 7c281329b82f651741578f696bc94f54f2414bd0 Mon Sep 17 00:00:00 2001
+From 90f0b898a27041ac46cea8977e54331991adb076 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sun, 29 Nov 2026 16:54:12 -0600
 Subject: [PATCH 06/12] Speedometer: the speed's digits raised clear of the
@@ -12,9 +12,7 @@ diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-g
 index 95c0471..cfc8f0c 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -290,9 +290,9 @@ impl Speedometer {
-             let (x, y) = (cx + a.cos() * half * LABEL_RADIUS, cy + a.sin() * half * LABEL_RADIUS);
-             centred(gdi, label, x.round() as i32, (y - 5.0).round() as i32, &n.to_string(), COL_LABEL);
+@@ -292,5 +292,5 @@ impl Speedometer {
          }
 -        let digits_y = (cy + half * 0.22).round() as i32;
 +        let digits_y = (cy + half * 0.11).round() as i32;
@@ -22,8 +20,6 @@ index 95c0471..cfc8f0c 100644
 -        centred(gdi, small, cx as i32, digits_y + 30, units.label(), COL_UNITS);
 +        centred(gdi, small, cx as i32, digits_y + 36, units.label(), COL_UNITS);
      }
- 
-     /// Draws the speedometer onto `back` (in COPY_DEST, left so) when it is
 -- 
 2.56.1
 

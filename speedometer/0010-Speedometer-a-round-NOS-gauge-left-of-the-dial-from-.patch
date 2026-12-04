@@ -1,4 +1,4 @@
-From 52ff034765c95c2e2973dd66a9b6c2da01ea2d91 Mon Sep 17 00:00:00 2001
+From 7c0a3a386a89c7f583f9d1b178009e324a0ca746 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sun, 29 Nov 2026 18:20:59 -0600
 Subject: [PATCH 10/12] Speedometer: a round NOS gauge left of the dial, from
@@ -12,9 +12,7 @@ diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-g
 index 0509571..e160076 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -54,11 +54,21 @@ use super::{GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
- const ABOARD: usize = 0x856_87f7;
- /// The speed of the car or train the player is in (f32, metres a second).
+@@ -56,2 +56,7 @@ const ABOARD: usize = 0x856_87f7;
  const SPEED: [usize; 1] = [0x9e2_a960];
 +/// The NOS left in the vehicle (f32, 1 full, 0 empty): 0 in cars without
 +/// NOS, 1 in one with it, dropping while it fired (0.84, then 0.43) and
@@ -22,9 +20,7 @@ index 0509571..e160076 100644
 +/// found, so the gauge shows once this is above 0 aboard ([`Speedometer`]).
 +const NOS: usize = 0x74d_fc8c;
  /// Faster than any vehicle: a value above it is not a speed.
- const MAX_SPEED: f32 = 150.0;
- 
- /// Tells this HUD apart from the panel's two (`GpuHud::mode`).
+@@ -61,2 +66,7 @@ const MAX_SPEED: f32 = 150.0;
  const MODE_SPEEDOMETER: u8 = 3;
 +const MODE_NOS: u8 = 4;
 +/// The NOS gauge's size, and the gap between it and the speedometer.
@@ -32,11 +28,7 @@ index 0509571..e160076 100644
 +const NOS_GAP: i32 = 10;
 +const COL_NOS: COLORREF = rgb(120, 190, 255);
  /// The layout size (before the panel's scale).
- const SIZE: (u32, u32) = (156, 156);
- const MARGIN_BOTTOM: i32 = 20;
-@@ -177,6 +187,64 @@ float4 ps(V v) : SV_Target {
- }
- "#;
+@@ -179,2 +189,60 @@ float4 ps(V v) : SV_Target {
  
 +/// The NOS gauge: a smaller smoked disc whose ring is lit blue to the NOS
 +/// left (`fill`), over the same sweep as the speedometer's scale, with the
@@ -97,11 +89,7 @@ index 0509571..e160076 100644
 +"#;
 +
  #[derive(Clone, Copy, Debug)]
- enum Units {
-     Mph,
-@@ -283,6 +351,12 @@ pub(super) struct Speedometer {
-     needle: f32,
-     /// Big digits, units, tick numbers, the gear's letter.
+@@ -285,2 +353,8 @@ pub(super) struct Speedometer {
      fonts: Option<[HFONT; 4]>,
 +    /// The NOS gauge, once the vehicle aboard has shown NOS; cleared on
 +    /// getting out.
@@ -110,11 +98,7 @@ index 0509571..e160076 100644
 +    nos_seen: bool,
 +    nos_painted: Option<u32>,
  }
- 
- impl Drop for Speedometer {
-@@ -311,7 +385,17 @@ fn centred(gdi: &GdiSurface, font: HFONT, x: i32, y: i32, s: &str, col: COLORREF
- 
- impl Speedometer {
+@@ -313,3 +387,13 @@ impl Speedometer {
      pub(super) fn new() -> Speedometer {
 -        Speedometer { gpu: None, failed: false, painted: None, needle: 0.0, fonts: None }
 +        Speedometer {
@@ -129,19 +113,11 @@ index 0509571..e160076 100644
 +            nos_painted: None,
 +        }
      }
- 
-     /// The numbers: tick labels round the dial, the gear's letter in its
-@@ -351,6 +435,7 @@ impl Speedometer {
-         }
-         let Some(speed) = vehicle_speed() else {
+@@ -353,2 +437,3 @@ impl Speedometer {
              self.needle = 0.0;
 +            self.nos_seen = false;
              return;
-         };
-         let shown = speed * units.per_metre_a_second();
-@@ -389,6 +474,44 @@ impl Speedometer {
-         let (top, step) = units.scale();
-         let fill = (self.needle / top as f32).clamp(0.0, 1.0);
+@@ -391,2 +476,40 @@ impl Speedometer {
          gpu.composite(host, list, back, (x, y), (draw_w, draw_h), &[draw_w as f32, draw_h as f32, fill, (top / step) as f32]);
 +        self.draw_nos(host, list, back, (x, y + draw_h as i32), format, fonts[1]);
 +    }
@@ -182,11 +158,7 @@ index 0509571..e160076 100644
 +        }
 +        gpu.composite(host, list, back, (x, y), (gpu.w, gpu.h), &[gpu.w as f32, gpu.h as f32, level, 0.0]);
      }
- }
- 
-@@ -413,6 +536,13 @@ mod tests {
-         assert_eq!(median_speed([f32::NAN]), None);
-     }
+@@ -415,2 +538,9 @@ mod tests {
  
 +    #[test]
 +    fn the_nos_shader_compiles() {
@@ -196,8 +168,6 @@ index 0509571..e160076 100644
 +    }
 +
      #[test]
-     fn the_dial_shader_compiles() {
-         use windows::core::s;
 -- 
 2.56.1
 

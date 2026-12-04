@@ -1,4 +1,4 @@
-From 7ea1e8b3ad7c6a293801883eccd8805ffe5b0c63 Mon Sep 17 00:00:00 2001
+From 0267d6053893855273b6ab8445bfb05da70528f8 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sun, 29 Nov 2026 21:40:33 -0600
 Subject: [PATCH 12/12] Speedometer: D and R from 0.1 m/s (was 1.0: P until
@@ -10,16 +10,14 @@ going backward without it shows D, the gear the car is in.
 ---
  .../victory-gpu/src/host/panel/speedometer.rs | 34 ++++++++++++-------
  crates/victory-gpu/src/lib.rs                 | 14 ++++++++
- crates/victory-hle/src/modules/gameinput.rs   |  6 ++++
- 3 files changed, 42 insertions(+), 12 deletions(-)
+ crates/victory-hle/src/modules/gameinput.rs   |  9 +++++
+ 3 files changed, 45 insertions(+), 12 deletions(-)
 
 diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
 index 59aa42a..c7444d2 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -104,8 +104,10 @@ const LABEL_RADIUS: f32 = 0.56;
- /// shader uses the same number.
- const GEAR_RADIUS: f32 = 0.16;
+@@ -106,4 +106,6 @@ const GEAR_RADIUS: f32 = 0.16;
  /// The gear shows D when the vehicle goes forward faster than this (metres a
 -/// second), R when it goes backward faster, else P.
 -const MOVING: f32 = 1.0;
@@ -28,11 +26,7 @@ index 59aa42a..c7444d2 100644
 +/// exactly, so 0.1 (0.2 mph) is clear of a standing car.
 +const MOVING: f32 = 0.1;
  /// The velocity (three f32, metres a second, world axes) whose length is
- /// [`SPEED`].
- const VELOCITY: usize = 0x9e2_a954;
-@@ -356,11 +358,14 @@ fn forward_speed() -> Option<f32> {
-     d.is_finite().then_some(d)
- }
+@@ -358,7 +360,10 @@ fn forward_speed() -> Option<f32> {
  
 -/// The gear letter for a speed along the vehicle's heading.
 -fn gear(forward: Option<f32>, speed: f32) -> char {
@@ -47,20 +41,12 @@ index 59aa42a..c7444d2 100644
 +        Some(f) if f < -MOVING && reversing => 'R',
 +        Some(f) if f.abs() > MOVING => 'D',
          Some(_) => 'P',
-         // No heading: D or P from the speed alone.
-         None if speed > MOVING => 'D',
-@@ -528,7 +533,7 @@ impl Speedometer {
-         }
-         let Some(gpu) = &mut self.gpu else { return };
+@@ -530,3 +535,3 @@ impl Speedometer {
          let value = shown.round() as u32;
 -        let gear = gear(forward_speed(), speed);
 +        let gear = gear(forward_speed(), speed, crate::brake());
          if self.painted != Some((value, gear)) || !gpu.initialized {
-             gpu.repaint(|gdi| Self::paint(gdi, fonts, value, gear, units));
-             self.painted = Some((value, gear));
-@@ -634,11 +639,16 @@ mod tests {
- 
-     #[test]
+@@ -636,7 +641,12 @@ mod tests {
      fn the_gear_follows_the_way_the_vehicle_goes() {
 -        assert_eq!(gear(Some(5.0), 5.0), 'D');
 -        assert_eq!(gear(Some(-5.0), 5.0), 'R');
@@ -78,15 +64,11 @@ index 59aa42a..c7444d2 100644
 +        assert_eq!(gear(None, 5.0, false), 'D');
 +        assert_eq!(gear(None, 0.05, false), 'P');
      }
- 
-     #[test]
 diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
 index dfdc42f..54c5824 100644
 --- a/crates/victory-gpu/src/lib.rs
 +++ b/crates/victory-gpu/src/lib.rs
-@@ -154,6 +154,20 @@ pub fn title_image_mapped(base: usize) {
-     TITLE_IMAGE.store(base, std::sync::atomic::Ordering::Release);
- }
+@@ -156,2 +156,16 @@ pub fn title_image_mapped(base: usize) {
  
 +static BRAKE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 +
@@ -103,25 +85,28 @@ index dfdc42f..54c5824 100644
 +}
 +
  /// Where the title's main image is mapped, once it is.
- #[cfg_attr(not(windows), allow(dead_code))]
- pub(crate) fn title_image() -> Option<usize> {
 diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/src/modules/gameinput.rs
-index 5e4353a..77c870b 100644
+index 5e4353a..6edd213 100644
 --- a/crates/victory-hle/src/modules/gameinput.rs
 +++ b/crates/victory-hle/src/modules/gameinput.rs
-@@ -990,6 +990,12 @@ impl State {
-         let stand_in = self
-             .steer
-             .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
-+        // Brake/reverse (LT) held on any pad given to the title, for the
-+        // speedometer's R.
-+        const BRAKE: f32 = 0.2;
-+        victory_gpu::brake_held(
-+            stand_in.left_trigger > BRAKE || pads.iter().flatten().any(|p| p.left_trigger > BRAKE),
-+        );
+@@ -467,2 +467,9 @@ fn fallback_for(keys: &[KeyState], pc_style: bool) -> PadState {
+ 
++/// Brake/reverse (LT) held on the stand-in or any pad given to the title, for
++/// the speedometer's R.
++fn note_brake(stand_in: &PadState, pads: &[Option<PadState>]) {
++    const BRAKE: f32 = 0.2;
++    victory_gpu::brake_held(stand_in.left_trigger > BRAKE || pads.iter().flatten().any(|p| p.left_trigger > BRAKE));
++}
++
+ /// Two pads as one: buttons of both, and of each axis and trigger the one
+@@ -993,2 +1000,3 @@ impl State {
          if one_pad {
++            note_brake(&stand_in, &pads);
              let pad = pads.into_iter().flatten().fold(stand_in, merged);
-             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+@@ -999,2 +1007,3 @@ impl State {
+         let any_pad = pads.iter().any(Option::is_some);
++        note_brake(&stand_in, &pads);
+         for (slot, pad) in pads.into_iter().enumerate() {
 -- 
 2.56.1
 

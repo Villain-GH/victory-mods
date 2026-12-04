@@ -1,4 +1,4 @@
-From 35dc750b7664aebb18614e8a4738063b5680add2 Mon Sep 17 00:00:00 2001
+From 73ad975086726193e2b98b7a93913b0747894481 Mon Sep 17 00:00:00 2001
 From: local <local@localhost>
 Date: Sun, 29 Nov 2026 17:14:57 -0600
 Subject: [PATCH 07/12] Speedometer: one speed for car and train (+0x9e2a960,
@@ -12,9 +12,7 @@ diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-g
 index cfc8f0c..00be255 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -12,15 +12,17 @@
- //! The values are the title's globals, at offsets in its main image found
- //! with `VICTORY_MEMSCAN`, `tools/scan-live.py` and `tools/scan-record.py`
+@@ -14,11 +14,13 @@
  //! (2026-11-29):
 -//! - aboard any vehicle: a byte, 1 in a car and on a train, 0 on foot
 -//!   ([`ABOARD`]); it followed every get-in and get-out of a live watch;
@@ -37,11 +35,7 @@ index cfc8f0c..00be255 100644
 +//!   +0x71288f0 read 0 while the train ridden moved on (Run D). In a car:
 +//!   0 in every stop, 16 and
  //!   21 in two fast phases (run 15:51), and following the car in a later
- //!   launch (Run C, 16:5x) as the length of the velocity in the three floats
- //!   before it. Of the five floats that held the same value in run 15:51,
-@@ -50,11 +52,7 @@ use super::{GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
- 
- /// The aboard-a-vehicle byte, as an offset in the title's main image.
+@@ -52,7 +54,3 @@ use super::{GdiSurface, GpuHud, Host, HostList, MARGIN_RIGHT, make_font, rgb};
  const ABOARD: usize = 0x856_87f7;
 -/// The at-a-car's-wheel byte.
 -const DRIVING: usize = 0x74e_1760;
@@ -50,18 +44,12 @@ index cfc8f0c..00be255 100644
 -/// A driven car's speed (f32, metres a second).
 +/// The speed of the car or train the player is in (f32, metres a second).
  const SPEED: [usize; 1] = [0x9e2_a960];
- /// Faster than any vehicle: a value above it is not a speed.
- const MAX_SPEED: f32 = 150.0;
-@@ -236,8 +234,7 @@ fn vehicle_speed() -> Option<f32> {
-     if read::<u8>(base + ABOARD)? != 1 {
-         return None;
+@@ -238,4 +236,3 @@ fn vehicle_speed() -> Option<f32> {
      }
 -    let speeds: &[usize] = if read::<u8>(base + DRIVING)? == 1 { &SPEED } else { &TRAIN_SPEED };
 -    median_speed(speeds.iter().filter_map(|&at| read::<f32>(base + at)))
 +    median_speed(SPEED.iter().filter_map(|&at| read::<f32>(base + at)))
  }
- 
- pub(super) struct Speedometer {
 -- 
 2.56.1
 
