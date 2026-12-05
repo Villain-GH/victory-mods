@@ -43,8 +43,9 @@ Manual gearbox from [jackonick/Manual-6](https://github.com/jackonick/Manual-6) 
 The mod drives the game's own gearbox: it holds the gear you pick inside the game's allowed range, so shift time, torque cut and limiter stay native. Only the player's car is touched.
 
 - B+X together: manual or automatic. B tap: up. X tap: down (holding either gives the game its own action back). `VICTORY_MANUAL=1` starts in manual, `VICTORY_MANUAL=0` leaves the mod out. Other variables: see Manual-6's README (`VICTORY_MANUAL_KEYS`, `VICTORY_MANUAL_LOG`).
-- Speedometer: the centre disc shows the car's own gear (R, 1 to n; P standing still in automatic) with MANUAL or AUTO above it, and flashes red when a downshift is refused. `VICTORY_SPEEDOMETER_GAUGE=rpm` turns the dial into a rev counter (red from the engine's top speed); the default is speed in mph or km/h. NOS and fuel gauges are unchanged.
+- Layout: by default the speedometer is Manual 6's own box (`VICTORY_SPEEDOMETER_LAYOUT=man6`): gear big on the left, MANUAL or AUTO and rpm on the right, the speed in mph or km/h below (the original shows rpm only), and a rev bar along the bottom (green, gold from 80% of the engine's top speed, red from 92%); the whole box goes red when a downshift is refused. `VICTORY_SPEEDOMETER_LAYOUT=dial` keeps the round dial.
+- Dial layout: the centre disc shows the car's own gear (R, 1 to n; P standing still in automatic) with MANUAL or AUTO above it, and flashes red when a downshift is refused. `VICTORY_SPEEDOMETER_GAUGE=rpm` turns the dial into a rev counter (red from the engine's top speed); the default is speed in mph or km/h. NOS and fuel gauges are unchanged.
 - Cars without a readable gearbox (electric, bicycle, train) show speed and the old D/R/P guess.
 - The hook checks the game function's bytes and does nothing on a title build other than 1.0.2.1.
 
-Checked: `git am` onto `villain` (with both other sets), `cargo check`, Manual-6's 12 tests, the speedometer tests. Not gameplay-tested.
+Checked: `cargo check`, Manual-6's 12 tests, the speedometer tests (both shaders compile). Not gameplay-tested; the box's text positions are untested on screen.

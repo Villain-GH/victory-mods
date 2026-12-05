@@ -1,0 +1,254 @@
+From 3f8667878654ba12f9d574b672761332dae97286 Mon Sep 17 00:00:00 2001
+From: victory-mods <victory-mods@localhost>
+Date: Fri, 4 Dec 2026 19:15:38 -0600
+Subject: [PATCH 2/2] Speedometer: Manual 6's own box as the default layout
+ (gear, MANUAL/AUTO, rpm, speed in mph/kmh, rev bar);
+ VICTORY_SPEEDOMETER_LAYOUT=dial keeps the dial
+
+---
+ .../victory-gpu/src/host/panel/speedometer.rs | 207 +++++++++++++++++-
+ 1 file changed, 204 insertions(+), 3 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index bfa5a84..0b5177e 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -6,2 +6,8 @@
+ //!
++//! `VICTORY_SPEEDOMETER_LAYOUT=man6` (the default) draws Manual 6's own box
++//! instead of the dial: the gear big on the left, MANUAL or AUTO and the rpm
++//! on the right, the speed in the chosen units below, and a rev bar (green,
++//! gold from 80 % of the top speed, red from 92 %) along the bottom; the whole
++//! box goes red while a downshift is refused. `dial` is the round dial below.
++//!
+ //! With Manual 6 (`victory-hle`'s `manual_gearbox`) the centre disc shows the
+@@ -133,2 +139,5 @@ const COL_UNITS: COLORREF = rgb(92, 222, 130);
+ const COL_MANUAL: COLORREF = rgb(255, 150, 60);
++const MODE_MAN6: u8 = 6;
++/// Manual 6's box, in layout units: 150 by 120 as its own display.
++const MAN6_SIZE: (u32, u32) = (150, 120);
+ 
+@@ -444,2 +453,99 @@ fn gear_text(gearbox: Option<crate::GearboxShown>, forward: Option<f32>, speed:
+ 
++/// Which speedometer is drawn (`VICTORY_SPEEDOMETER_LAYOUT`).
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Layout {
++    Dial,
++    Man6,
++}
++
++fn layout() -> Layout {
++    static SET: OnceLock<Layout> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let set = std::env::var("VICTORY_SPEEDOMETER_LAYOUT").unwrap_or_default();
++        match set.trim().to_ascii_lowercase().as_str() {
++            "" | "man6" => Layout::Man6,
++            "dial" => Layout::Dial,
++            other => {
++                tracing::warn!(value = other, "VICTORY_SPEEDOMETER_LAYOUT: want man6 or dial; man6 kept");
++                Layout::Man6
++            }
++        }
++    })
++}
++
++/// What Manual 6's box says; the GDI texture is repainted when it changes.
++#[derive(Clone, Debug, PartialEq)]
++struct ManFace {
++    gear: String,
++    /// Manual or automatic, and the rpm (to the nearest ten): when the gearbox is read.
++    manual: Option<bool>,
++    rpm: Option<u32>,
++    speed: u32,
++    unit: &'static str,
++}
++
++/// How far the revs are to the engine's top speed, 0 to 1; 0 when unknown.
++fn rev_share(gearbox: Option<crate::GearboxShown>) -> f32 {
++    match gearbox {
++        Some(g) if g.redline_rpm > 0 => (g.rpm as f32 / g.redline_rpm as f32).clamp(0.0, 1.0),
++        _ => 0.0,
++    }
++}
++
++/// Manual 6's box: a smoked rounded box (red while a downshift is refused), the
++/// rev bar along the bottom (green, gold from 80 %, red from 92 %), the GDI
++/// text texture on top. Layout units as in `MAN6_SIZE`.
++const MAN6_SHADER_SRC: &str = r#"
++#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
++cbuffer Box : register(b0) { float2 size; float fill; float alert; };
++Texture2D<float4> labels : register(t0);
++SamplerState samp : register(s0);
++
++struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
++
++[RootSignature(RS)]
++V vs(uint id : SV_VertexID) {
++    V v;
++    v.uv = float2((id << 1) & 2, id & 2);
++    v.pos = float4(v.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
++    return v;
++}
++
++void over(inout float4 acc, float3 col, float a) {
++    float out_a = a + acc.a * (1.0 - a);
++    if (out_a > 0.0) acc.rgb = (col * a + acc.rgb * acc.a * (1.0 - a)) / out_a;
++    acc.a = out_a;
++}
++
++float inside(float dist, float edge) { return 1.0 - smoothstep(edge - 0.75, edge + 0.75, dist); }
++
++[RootSignature(RS)]
++float4 ps(V v) : SV_Target {
++    float s = size.x / 150.0;
++    float2 px = v.uv * size;
++    float4 acc = float4(0.0, 0.0, 0.0, 0.0);
++
++    // The box, corners rounded by 8 layout units.
++    float corner = 8.0 * s;
++    float2 q = abs(px - size * 0.5) - (size * 0.5 - corner);
++    float sd = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - corner;
++    over(acc, lerp(float3(0.0, 0.0, 0.0), float3(0.55, 0.0, 0.0), alert), inside(sd, 0.0) * 0.82);
++
++    // The rev bar: x 12..138, y 98..112.
++    float2 lo = float2(12.0, 98.0) * s;
++    float2 hi = float2(138.0, 112.0) * s;
++    float on_bar = step(lo.x, px.x) * step(px.x, hi.x) * step(lo.y, px.y) * step(px.y, hi.y);
++    float lit_to = lo.x + (hi.x - lo.x) * saturate(fill);
++    float3 lit = fill >= 0.92 ? float3(1.0, 0.0, 0.0) : (fill >= 0.8 ? float3(1.0, 0.84, 0.0) : float3(0.2, 0.8, 0.2));
++    over(acc, px.x <= lit_to ? lit : float3(0.41, 0.41, 0.41), on_bar);
++
++    float4 tx = labels.SampleLevel(samp, v.uv, 0);
++    float la = saturate(max(tx.r, max(tx.g, tx.b)));
++    if (la > 0.0) over(acc, tx.rgb / la, la);
++
++    if (acc.a <= 0.002) discard;
++    return acc;
++}
++"#;
++
+ /// What the dial's numbers say; the GDI texture is repainted when it changes.
+@@ -463,4 +569,8 @@ pub(super) struct Speedometer {
+     needle_unit: &'static str,
+-    /// Big digits, units, tick numbers, the gear's letter.
+-    fonts: Option<[HFONT; 4]>,
++    /// Big digits, units, tick numbers, the gear's letter; Manual 6's box's gear and speed.
++    fonts: Option<[HFONT; 6]>,
++    /// Manual 6's box ([`Layout::Man6`]).
++    man_gpu: Option<GpuHud>,
++    man_failed: bool,
++    man_painted: Option<ManFace>,
+     /// The NOS gauge, once the vehicle aboard has shown NOS; cleared on
+@@ -541,2 +651,5 @@ impl Speedometer {
+             fonts: None,
++            man_gpu: None,
++            man_failed: false,
++            man_painted: None,
+             nos_gpu: None,
+@@ -556,3 +669,3 @@ impl Speedometer {
+     /// is "nothing" to the shader.
+-    fn paint(gdi: &GdiSurface, [big, small, label, gear_font]: [HFONT; 4], face: &Face) {
++    fn paint(gdi: &GdiSurface, [big, small, label, gear_font, ..]: [HFONT; 6], face: &Face) {
+         gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, rgb(0, 0, 0));
+@@ -621,4 +734,11 @@ impl Speedometer {
+                 make_font(15, FW_BOLD.0 as i32, face),
++                make_font(44, FW_BOLD.0 as i32, face),
++                make_font(22, FW_BOLD.0 as i32, face),
+             ]
+         });
++        if layout() == Layout::Man6 {
++            let shown = speed * units.per_metre_a_second();
++            self.draw_man6(host, list, back, (width, height), format, fonts, (shown, units, gearbox, speed));
++            return;
++        }
+         if self.gpu.as_ref().is_none_or(|g| g.format != format) {
+@@ -662,2 +782,66 @@ impl Speedometer {
+ 
++    /// Manual 6's box at the bottom-right, then the fuel and NOS gauges left of
++    /// it. `(speed in the units, units, gearbox, speed in metres a second)`.
++    #[allow(clippy::too_many_arguments)]
++    fn draw_man6(
++        &mut self,
++        host: &Host,
++        list: &HostList,
++        back: &ID3D12Resource,
++        (width, height): (u32, u32),
++        format: DXGI_FORMAT,
++        fonts: [HFONT; 6],
++        (shown, units, gearbox, speed): (f32, Units, Option<crate::GearboxShown>, f32),
++    ) {
++        if self.man_failed {
++            return;
++        }
++        if self.man_gpu.as_ref().is_none_or(|g| g.format != format) {
++            std::mem::forget(self.man_gpu.take());
++            self.man_gpu = GpuHud::new(host, format, MODE_MAN6, MAN6_SIZE, MAN6_SHADER_SRC);
++            self.man_failed = self.man_gpu.is_none();
++            self.man_painted = None;
++            if self.man_failed {
++                tracing::warn!("speedometer: Manual 6's box could not be made; not drawn");
++            }
++        }
++        let Some(gpu) = &mut self.man_gpu else { return };
++        let face = ManFace {
++            gear: gear_text(gearbox, forward_speed(), speed, crate::brake()),
++            manual: gearbox.map(|g| g.manual),
++            rpm: gearbox.map(|g| (g.rpm + 5) / 10 * 10),
++            speed: shown.round() as u32,
++            unit: units.label(),
++        };
++        if self.man_painted.as_ref() != Some(&face) || !gpu.initialized {
++            gpu.repaint(|gdi| Self::paint_man6(gdi, fonts, &face));
++            self.man_painted = Some(face);
++        }
++        let draw_w = gpu.w.min(width.saturating_sub(MARGIN_RIGHT as u32 * 2).max(1));
++        let draw_h = gpu.h.min(height.saturating_sub(MARGIN_BOTTOM as u32 * 2).max(1));
++        let x = (width as i32 - draw_w as i32 - MARGIN_RIGHT).max(0);
++        let y = (height as i32 - draw_h as i32 - MARGIN_BOTTOM).max(0);
++        let alert = if gearbox.is_some_and(|g| g.refused) { 1.0 } else { 0.0 };
++        gpu.composite(host, list, back, (x, y), (draw_w, draw_h), &[draw_w as f32, draw_h as f32, rev_share(gearbox), alert]);
++        let left = self.draw_fuel(host, list, back, (x, y + draw_h as i32), format, fonts[1]);
++        self.draw_nos(host, list, back, (left, y + draw_h as i32), format, fonts[1]);
++    }
++
++    /// Manual 6's text: the gear (left), mode and rpm (right), the speed below.
++    /// Black is "nothing" to the shader.
++    fn paint_man6(gdi: &GdiSurface, [_, small, _, _, gear_font, speed_font]: [HFONT; 6], face: &ManFace) {
++        gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, rgb(0, 0, 0));
++        centred(gdi, gear_font, 40, 2, &face.gear, COL_WHITE);
++        if let Some(manual) = face.manual {
++            let (text, col) = if manual { ("MANUAL", COL_MANUAL) } else { ("AUTO", COL_LABEL) };
++            centred(gdi, small, 112, 12, text, col);
++        }
++        if let Some(rpm) = face.rpm {
++            centred(gdi, small, 112, 34, &rpm.to_string(), COL_WHITE);
++            centred(gdi, small, 112, 50, "RPM", COL_LABEL);
++        }
++        centred(gdi, speed_font, 48, 64, &face.speed.to_string(), COL_WHITE);
++        centred(gdi, small, 112, 72, face.unit, COL_UNITS);
++    }
++
+     /// The fuel gauge, left of the speedometer at `(left, bottom)` (its
+@@ -823,2 +1007,19 @@ mod tests {
+ 
++    #[test]
++    fn the_man6_shader_compiles() {
++        use windows::core::s;
++        super::super::compile_shader(super::MAN6_SHADER_SRC, s!("vs"), s!("vs_5_1")).expect("vs");
++        super::super::compile_shader(super::MAN6_SHADER_SRC, s!("ps"), s!("ps_5_1")).expect("ps");
++    }
++
++    #[test]
++    fn the_rev_bar_is_the_share_of_the_top_speed() {
++        assert_eq!(super::rev_share(None), 0.0);
++        assert_eq!(super::rev_share(box_(2, true)), 0.5);
++        let over = Some(GearboxShown { gear: 2, manual: true, rpm: 7000, redline_rpm: 6000, refused: false });
++        assert_eq!(super::rev_share(over), 1.0);
++        let unknown = Some(GearboxShown { gear: 2, manual: true, rpm: 3000, redline_rpm: 0, refused: false });
++        assert_eq!(super::rev_share(unknown), 0.0);
++    }
++
+     #[test]
+-- 
+2.56.1
+
