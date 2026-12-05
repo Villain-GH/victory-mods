@@ -17,6 +17,8 @@ Checked with `git am` and `cargo check` on `villain` (`2d74bc1`), `upstream-base
 
 ## first-person
 
+![First person from inside a car, the speedometer dial bottom right](docs/first-person.jpg)
+
 Switch: `VICTORY_FIRST_PERSON=1` (off by default).
 
 Adds first person as View's fourth step. Hooks the title's own toggle action `0x5596a781`: a call at title `+0x42242de` is patched to a stub that asks the title first, then View (`0xbd4a4d8d`, `0xb36375c2`) with guards. The patch checks an FNV hash of title `+0x42240e0..+0x42242e3` and refuses to apply on a different title build.
