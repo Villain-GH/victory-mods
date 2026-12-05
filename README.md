@@ -1,14 +1,10 @@
 # victory-mods
 
+<p align="center"><img src="docs/speedometer-dial.png" alt="The speedometer dial: rev scale, gear, speed, and the NOS and fuel bars around its left side" width="420"></p>
+
 Three drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 like the fork.
 
-![First person, with the speedometer and fuel gauge bottom right](docs/first-person-speedometer.png)
-
-![Third person, same HUD](docs/third-person-speedometer.png)
-
 larp-linux users: first person and the same speedometer, ported to larp, are in [`larp/`](larp/).
-
-![larp: the dial in first person](docs/larp-dial-drive.png)
 
 Apply from the fork's source root, on any branch of the fork:
 

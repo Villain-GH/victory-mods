@@ -2,8 +2,6 @@
 
 First person and the speedometer for [larp-linux](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS) (the larp Windows-compat layer, Linux fork), GPL-3.0 like larp.
 
-![Dial, NOS and fuel bars, aboard a car](../docs/larp-dial-call.png)
-
 Apply on `main` of larp-linux (checked on `ca8e628`, with `git am` and a release build):
 
     git am /path/to/victory-mods/larp/*.patch
