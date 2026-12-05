@@ -6,6 +6,10 @@ Three drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 
 
 ![Third person, same HUD](docs/third-person-speedometer.png)
 
+larp-linux users: first person and the same speedometer, ported to larp, are in [`larp/`](larp/).
+
+![larp: the dial in first person](docs/larp-dial-drive.png)
+
 Apply from the fork's source root, on any branch of the fork:
 
     /path/to/victory-mods/apply.sh                 # both sets

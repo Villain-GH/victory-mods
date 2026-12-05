@@ -1,0 +1,1682 @@
+From 531737ce80cc011eb6ed0e898b388ccc20e1878a Mon Sep 17 00:00:00 2001
+From: villain <villain@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 12:47:19 -0600
+Subject: [PATCH 3/3] Speedometer: transparent round dial with RPM, NOS and
+ fuel/charge bars (LARP_SPEEDOMETER=1|mph|kmh)
+
+Round dial drawn by the overlay with per-pixel alpha, scaled with the output height (LARP_SPEEDOMETER_SCALE), speed in large digits, gear disc, NOS and fuel/battery bars with icon and percent. Needle is RPM where the gearbox is read, speed otherwise. LARP_SPEEDOMETER_DEMO=1 shows it on foot.
+---
+ crates/larp-gpu/src/host.rs         |   1 +
+ crates/larp-gpu/src/lib.rs          |  62 +++
+ crates/larp-gpu/src/overlay.rs      | 182 ++++++++-
+ crates/larp-gpu/src/overlay/dial.rs | 601 ++++++++++++++++++++++++++++
+ crates/larp-gpu/src/planes.rs       |  31 +-
+ crates/larp-gpu/src/speedometer.rs  | 545 +++++++++++++++++++++++++
+ 6 files changed, 1402 insertions(+), 20 deletions(-)
+ create mode 100644 crates/larp-gpu/src/overlay/dial.rs
+ create mode 100644 crates/larp-gpu/src/speedometer.rs
+
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index cddf679..180a102 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -11942,6 +11942,7 @@ impl Meter {
+         }
+         self.plots.frame();
+         crate::overlay::perf::frame();
++        crate::speedometer::frame();
+         crate::cardzones::frame();
+         let elapsed = self.since.elapsed();
+         if elapsed < std::time::Duration::from_secs(1) {
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index f511a40..41db955 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -16,6 +16,7 @@
+ //! `present` (swap chain).
+ 
+ mod submitzones;
++mod speedometer;
+ pub mod framewaits;
+ #[cfg(feature = "aftermath")]
+ mod aftermath;
+@@ -191,3 +192,64 @@ pub use watch::{
+     title_memory_remapping,
+     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
+ };
++
++static TITLE_IMAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++
++/// Records where the title's main image is mapped, for what reads the
++/// title's globals (the speedometer, `LARP_SPEEDOMETER`).
++pub fn title_image_mapped(base: usize) {
++    TITLE_IMAGE.store(base, std::sync::atomic::Ordering::Release);
++}
++
++static BRAKE_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Records whether the pad given to the title holds brake/reverse (its left
++/// trigger), for the speedometer's R.
++pub fn brake_held(held: bool) {
++    BRAKE_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
++}
++
++/// The player's gearbox as Manual 6 last read it, for the speedometer.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct GearboxShown {
++    /// The engaged gear as a driver counts it: 0 reverse, 1 first, and so on.
++    pub gear: u8,
++    /// Manual mode is on (the driver picks the gear).
++    pub manual: bool,
++    /// The engine's speed now and its top speed, in revolutions a minute.
++    pub rpm: u32,
++    pub redline_rpm: u32,
++    /// A downshift was refused (it would over-rev) a moment ago.
++    pub refused: bool,
++}
++
++/// How long a [`gearbox_shown`] reading stays good: the gearbox is read every
++/// physics step, so a reading this old is of a car no longer driven.
++const GEARBOX_FRESH: std::time::Duration = std::time::Duration::from_millis(500);
++
++static GEARBOX: std::sync::Mutex<Option<(GearboxShown, std::time::Instant)>> = std::sync::Mutex::new(None);
++
++/// Records the player's gearbox, as read in the title's gearbox update.
++pub fn gearbox_shown(shown: GearboxShown) {
++    *GEARBOX.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((shown, std::time::Instant::now()));
++}
++
++/// The player's gearbox, if [`gearbox_shown`] has read it just now (not in an
++/// electric car, on a bicycle or train, or before the car is found).
++pub(crate) fn gearbox() -> Option<GearboxShown> {
++    let (shown, at) = (*GEARBOX.lock().unwrap_or_else(std::sync::PoisonError::into_inner))?;
++    (at.elapsed() < GEARBOX_FRESH).then_some(shown)
++}
++
++/// Whether brake/reverse is held ([`brake_held`]).
++pub(crate) fn brake() -> bool {
++    BRAKE_HELD.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Where the title's main image is mapped, once it is.
++pub(crate) fn title_image() -> Option<usize> {
++    match TITLE_IMAGE.load(std::sync::atomic::Ordering::Acquire) {
++        0 => None,
++        base => Some(base),
++    }
++}
+diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
+index 4aea4ee..3be33aa 100644
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -14,9 +14,12 @@
+ //! shown, the present reads one flag and nothing else is done; nothing runs
+ //! on the recording threads.
+ 
++mod dial;
+ mod font;
+ pub mod perf;
+ 
++pub use dial::{Dial, Kind, Level, Scale};
++
+ use std::sync::Mutex;
+ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ 
+@@ -63,6 +66,9 @@ pub enum Band {
+     /// scale). The row is three pixels higher than the bar. Its spans are
+     /// not drawn.
+     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
++    /// The speedometer's round dial with its gauges, [`dial::HEIGHT`] high,
++    /// across the panel's width. Its spans are not drawn.
++    Dial(Dial),
+ }
+ 
+ /// Text at a column of the panel's grid.
+@@ -95,9 +101,11 @@ enum Place {
+     Middle = 0,
+     Corner = 1,
+     Top = 2,
++    /// The bottom right corner (the speedometer, [`show_gauge`]).
++    Gauge = 3,
+ }
+ 
+-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
++const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Gauge];
+ 
+ /// A place's panel: whether it shows, and the panel with its number (one
+ /// more at each show, over all places).
+@@ -106,7 +114,7 @@ struct Slot {
+     panel: Mutex<Option<(u64, Panel)>>,
+ }
+ 
+-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
++static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
+ /// Whether any panel shows: the one thing the present reads while none does.
+ static SHOWN: AtomicBool = AtomicBool::new(false);
+ /// Held while a place's flag and [`SHOWN`] change together, so that one
+@@ -162,6 +170,17 @@ pub(crate) fn hide_top() {
+     take_away(Place::Top);
+ }
+ 
++/// Shows `panel` in the bottom right corner from the next present on, in
++/// place of the one shown there.
++pub(crate) fn show_gauge(panel: Panel) {
++    put(Place::Gauge, panel);
++}
++
++/// Shows no panel in the bottom right corner from the next present on.
++pub(crate) fn hide_gauge() {
++    take_away(Place::Gauge);
++}
++
+ /// Whether a panel is to be drawn.
+ pub(crate) fn shown() -> bool {
+     SHOWN.load(Ordering::Acquire)
+@@ -234,6 +253,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
+         Band::Rule => RULE_H,
+         Band::Bars(_) | Band::Head => 2 * look.row,
+         Band::Meter { thick, .. } => u32::from(*thick) + 3,
++        Band::Dial(_) => dial::HEIGHT,
+         Band::Plain | Band::Selected => look.row,
+     }
+ }
+@@ -267,6 +287,9 @@ pub(crate) struct Picture {
+     pub(crate) width: u32,
+     pub(crate) height: u32,
+     pub(crate) pixels: Vec<[u8; 3]>,
++    /// Each pixel's coverage, for a picture the game shows through (the
++    /// speedometer's): its pixels are not weighted by it. None: opaque.
++    pub(crate) alpha: Option<Vec<u8>>,
+ }
+ 
+ /// Draws `panel` as `look` has it. An edge is its place before scaling
+@@ -299,6 +322,8 @@ fn raster(panel: &Panel, look: Look) -> Picture {
+     // Text, drawn once the bands are down: column, top before scaling, the
+     // glyphs' size (1, or 2 for a head row's first span), text, colour.
+     let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
++    // Dials, drawn after the bands: where each stands (pixels) and what it shows.
++    let mut dials: Vec<((f32, f32), &Dial)> = Vec::new();
+     for row in &panel.rows {
+         let rh = row_height(&row.band, &look);
+         let (y0, y1) = (px(y), px(y + rh));
+@@ -344,6 +369,11 @@ fn raster(panel: &Panel, look: Look) -> Picture {
+                 y += rh;
+                 continue;
+             }
++            Band::Dial(dial) => {
++                dials.push(((px(look.margin) as f32, y0 as f32), dial));
++                y += rh;
++                continue;
++            }
+             Band::Plain | Band::Head => {}
+         }
+         // Glyphs sit in the middle of their row. In a head row the first
+@@ -402,10 +432,18 @@ fn raster(panel: &Panel, look: Look) -> Picture {
+             }
+         }
+     }
++    // A panel of nothing but dials is clear where they are not drawn.
++    let clear = !panel.rows.is_empty() && panel.rows.iter().all(|r| matches!(r.band, Band::Dial(_)));
++    let mut alpha = if dials.is_empty() { Vec::new() } else { vec![if clear { 0 } else { 255 }; (width * height) as usize] };
++    let canvas = (u32::from(panel.columns) * CELL_W) as f32;
++    for (at, dial) in dials {
++        dial::draw(&mut pixels, &mut alpha, (width, height), at, look.scale, canvas, dial);
++    }
+     Picture {
+         width,
+         height,
+         pixels,
++        alpha: clear.then_some(alpha),
+     }
+ }
+ 
+@@ -465,17 +503,23 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
+         // SAFETY: inside the caller's rows.
+         let out = unsafe { to.add(y * pitch) };
+         for (x, &[r, g, b]) in row.iter().enumerate() {
++            // A clear picture's colours are weighted by their coverage (the
++            // pass that draws it blends one, one minus alpha).
++            let a = picture.alpha.as_ref().map_or(255, |a| a[y * picture.width as usize + x]);
++            let weighted = |v: u8| (u16::from(v) * u16::from(a) / 255) as u8;
++            let straight = (r, g, b);
++            let (r, g, b) = if a == 255 { (r, g, b) } else { (weighted(r), weighted(g), weighted(b)) };
+             // SAFETY: as above; `x` is below the width.
+             unsafe {
+                 match texel {
+                     Texel::Rgba8 => out
+                         .add(4 * x)
+                         .cast::<[u8; 4]>()
+-                        .write_unaligned([r, g, b, 255]),
++                        .write_unaligned([r, g, b, a]),
+                     Texel::Bgra8 => out
+                         .add(4 * x)
+                         .cast::<[u8; 4]>()
+-                        .write_unaligned([b, g, r, 255]),
++                        .write_unaligned([b, g, r, a]),
+                     Texel::Rgb10a2 => {
+                         let ten = |v: u8| u32::from(v) * 1023 / 255;
+                         let v = ten(r) | ten(g) << 10 | ten(b) << 20 | 3 << 30;
+@@ -497,7 +541,10 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
+                         out.add(4 * x).cast::<u32>().write_unaligned(v);
+                     }
+                     Texel::Rgba16f => {
+-                        let v = [half(linear(r)), half(linear(g)), half(linear(b)), half(1.0)];
++                        // The colours are made linear before they are weighted.
++                        let weight = f32::from(a) / 255.0;
++                        let (r, g, b) = straight;
++                        let v = [half(linear(r) * weight), half(linear(g) * weight), half(linear(b) * weight), half(weight)];
+                         out.add(8 * x).cast::<[u16; 4]>().write_unaligned(v);
+                     }
+                 }
+@@ -547,6 +594,43 @@ mod copy {
+         /// How far the picture stands in from the output's edges (the
+         /// corner's panel).
+         inset: u32,
++        /// For a picture the game shows through: its texture, in the state
++        /// pixel shaders read it in, and the texture's format.
++        clear: Option<(ID3D12Resource, DXGI_FORMAT)>,
++    }
++
++    /// The scale the speedometer is drawn at: its dial a fixed share of the
++    /// output's height, as the game's own interface is, times
++    /// `LARP_SPEEDOMETER_SCALE` (1 by default). In eighths.
++    fn gauge_scale(back_height: u32) -> f32 {
++        static FACTOR: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
++        let factor = *FACTOR.get_or_init(|| {
++            std::env::var("LARP_SPEEDOMETER_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|f| f.is_finite() && *f > 0.0).unwrap_or(1.0)
++        });
++        let share = 0.12;
++        ((back_height as f32 * share / super::dial::DIAL_HEIGHT * factor * 8.0).round() / 8.0).clamp(0.5, 8.0)
++    }
++
++    /// A texture of the clear picture's format, to be copied into.
++    fn texture(host: &crate::host::Host, format: DXGI_FORMAT, width: u32, height: u32) -> Option<ID3D12Resource> {
++        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: u64::from(width),
++            Height: height,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: format,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++            ..Default::default()
++        };
++        let mut texture: Option<ID3D12Resource> = None;
++        // SAFETY: plain creation of a texture.
++        unsafe {
++            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture).ok()?;
++        }
++        texture
+     }
+ 
+     /// Between the corner's panel and the output's edges, before scaling.
+@@ -565,7 +649,7 @@ mod copy {
+         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+     }
+ 
+-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
++    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
+ 
+     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
+         Some(match format {
+@@ -595,7 +679,7 @@ mod copy {
+         let buffers: Vec<ID3D12Resource> = PLACES
+             .iter()
+             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
++            .flat_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+             .collect();
+         (!buffers.is_empty()).then_some(buffers)
+     }
+@@ -611,28 +695,45 @@ mod copy {
+         width: u32,
+         height: u32,
+         place: Place,
+-    ) -> Option<ID3D12Resource> {
++    ) -> Vec<ID3D12Resource> {
+         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+         let output = (width, height, format.0, texel, crate::hdr::panel_look());
++        let format_back = format;
+         if drawn.as_ref().is_some_and(|d| d.output != output) {
+             *drawn = None;
+         }
+-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0 });
++        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, clear: None });
++        let mut held = Vec::new();
+         let look_of = |panel: &Panel| match place {
+             Place::Middle => {
+                 let s = scale(panel, width, height);
+                 (s > 0).then(|| Look::menu(s))
+             }
+-            Place::Corner | Place::Top => {
+-                let look = Look::corner(corner_scale(height));
++            Place::Corner | Place::Top | Place::Gauge => {
++                let look = Look::corner(if place == Place::Gauge { gauge_scale(height) } else { corner_scale(height) });
+                 let (w, h) = size(panel, &look);
+                 (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
+             }
+         };
+         if let Some((number, picture, look)) = picture(place, d.number, look_of) {
++            // A clear picture goes into a texture of its own, in a format that
++            // keeps its alpha (not the back buffer's, which may have two bits of it).
++            let clear = picture.alpha.is_some();
++            let texel = match (clear, texel) {
++                (false, texel) => texel,
++                (true, Texel::Rgba16f) => Texel::Rgba16f,
++                (true, _) => Texel::Rgba8,
++            };
++            let format = match (clear, texel) {
++                (false, _) => format,
++                (true, Texel::Rgba16f) => DXGI_FORMAT_R16G16B16A16_FLOAT,
++                (true, _) => DXGI_FORMAT_R8G8B8A8_UNORM,
++            };
+             let pitch = (picture.width as u64 * texel.bytes() as u64)
+                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
++            let Some((resource, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height)) else {
++                return held;
++            };
+             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                 Offset: 0,
+                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+@@ -646,20 +747,55 @@ mod copy {
+             // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
+             // picture's rows, and nothing reads it yet.
+             unsafe { encode(&picture, texel, data, pitch as usize) };
++            if clear {
++                // Copied into its texture once, here; later lists draw from the texture.
++                let Some(texture) = texture(host, format, picture.width, picture.height) else {
++                    return held;
++                };
++                let from = D3D12_TEXTURE_COPY_LOCATION {
++                    // SAFETY: a borrowed pointer the location never releases.
++                    pResource: unsafe { std::mem::transmute_copy(&resource) },
++                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
++                };
++                let to = D3D12_TEXTURE_COPY_LOCATION {
++                    // SAFETY: as above.
++                    pResource: unsafe { std::mem::transmute_copy(&texture) },
++                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++                };
++                // SAFETY: an open list; the texture is new, in the copy-destination
++                // state, and the upload buffer is kept until the list has run.
++                unsafe {
++                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
++                    list.ResourceBarrier(&[crate::host::transition(
++                        &texture,
++                        D3D12_RESOURCE_STATE_COPY_DEST,
++                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
++                    )]);
++                }
++                held.push(resource.clone());
++                d.clear = Some((texture, format));
++            } else {
++                d.clear = None;
++            }
+             d.buffer = Some((resource, footprint));
+             d.number = number;
+             d.inset = if place == Place::Middle { 0 } else { look.px(CORNER_INSET) };
+         }
+-        let (buffer, footprint) = d.buffer.as_ref()?;
++        let Some((buffer, footprint)) = d.buffer.as_ref() else {
++            return held;
++        };
+         let f = footprint.Footprint;
+         let inset = d.inset;
+         if f.Width + inset > width || f.Height + inset > height {
+-            return None;
++            return held;
+         }
+         let (x, y) = match place {
+             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+             Place::Corner => (inset, inset),
+             Place::Top => ((width - f.Width) / 2, inset),
++            Place::Gauge => (width - f.Width - inset, height - f.Height - inset),
+         };
+         let from = D3D12_TEXTURE_COPY_LOCATION {
+             // SAFETY: a borrowed pointer the location never releases.
+@@ -673,10 +809,26 @@ mod copy {
+             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+         };
++        if let Some((texture, viewed)) = &d.clear {
++            // Drawn over the frame, blended by its alpha: the back buffer is
++            // a render target for the draw and a copy destination again after.
++            // SAFETY: an open list and the back buffer in the copy-destination state.
++            unsafe {
++                list.ResourceBarrier(&[crate::host::transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
++            }
++            crate::planes::record_in(host, list, back, format_back, texture, *viewed, true, [x as i32, y as i32], [f.Width, f.Height]);
++            // SAFETY: as above.
++            unsafe {
++                list.ResourceBarrier(&[crate::host::transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
++            }
++            held.push(texture.clone());
++            return held;
++        }
+         // SAFETY: an open list; the back buffer is a copy destination and
+         // holds the footprint at (x, y); the caller keeps the buffer until
+         // the list has run.
+         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
+-        Some(buffer.clone())
++        held.push(buffer.clone());
++        held
+     }
+ }
+diff --git a/crates/larp-gpu/src/overlay/dial.rs b/crates/larp-gpu/src/overlay/dial.rs
+new file mode 100644
+index 0000000..524e065
+--- /dev/null
++++ b/crates/larp-gpu/src/overlay/dial.rs
+@@ -0,0 +1,601 @@
++//! The speedometer's round dial (`LARP_SPEEDOMETER_LAYOUT=dial`), drawn on
++//! the processor into the panel's picture: an open arc of ticks with the
++//! scale's numbers inside it and a red band at its end, a thin needle, the
++//! gear in a ring at the centre with MAN or AUTO on its left and the speed's
++//! units on its right, and the speed in large slanted digits below, the
++//! leading zeros dim. The NOS and fuel levels are rounded bars curved round
++//! the dial's left side, each with an icon and its percent under the dial.
++//! The letters are the overlay's own font.
++//!
++//! The picture has an alpha channel: only what is drawn is opaque, the rest
++//! shows the game through it (a faint dark disc keeps the numbers legible).
++
++use super::{CELL_W, font};
++
++/// The dial's square, in the units it is designed in.
++const SIZE: f32 = 156.0;
++/// The panel's pixels before scaling for one of the designed units: the
++/// corner panel is drawn at three quarters of a pixel for each of its own.
++const ZOOM: f32 = 4.0 / 3.0;
++
++/// The dial's own height, and the strip under it that the bars' readouts
++/// stand in, in the panel's units before scaling.
++pub(super) const DIAL_HEIGHT: f32 = SIZE * ZOOM;
++const READOUT_H: f32 = 26.0;
++/// The dial and the strip, in the panel's units before scaling.
++pub(super) const HEIGHT: u32 = ((SIZE + READOUT_H) * ZOOM + 0.5) as u32;
++/// A readout (icon, then the percent) and the gap between two, in the
++/// designed units.
++const READOUT_W: f32 = 41.0;
++const READOUT_GAP: f32 = 5.0;
++const ICON: f32 = 14.0;
++
++/// The dial's radius, and the bars that curve round its left side: each is
++/// `BAR` thick with `BAR_GAP` between it and the dial or the bar inside it,
++/// over the sweep from `BAR_FROM` to `BAR_TO` (clockwise from 3 o'clock:
++/// bottom left to top left, round ends).
++const RADIUS: f32 = SIZE * 0.5 * 0.96;
++const BAR: f32 = 5.0;
++const BAR_GAP: f32 = 4.0;
++const BAR_FROM: f32 = 125.0 * std::f32::consts::PI / 180.0;
++const BAR_TO: f32 = 235.0 * std::f32::consts::PI / 180.0;
++
++/// Where the dial's scale starts (degrees clockwise from 3 o'clock) and how
++/// far it sweeps: from bottom left over the top to bottom right.
++const START: f32 = 135.0 * std::f32::consts::PI / 180.0;
++const SWEEP: f32 = 270.0 * std::f32::consts::PI / 180.0;
++const TAU: f32 = std::f32::consts::TAU;
++/// The ticks between one number and the next, counting the numbered one.
++const SUBS: f32 = 5.0;
++/// How far the speed's digits and the units lean (a glyph row's width for each row of height).
++const SLANT: f32 = 0.2;
++
++/// The dial's scale: 0 to `top`, a numbered tick every `step` (the number is
++/// the value over `per`), the band at its end red from `red` (thousandths of
++/// the sweep).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Scale {
++    pub top: u16,
++    pub step: u16,
++    pub per: u16,
++    pub red: u16,
++}
++
++/// What a bar measures.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Kind {
++    Nos,
++    Fuel,
++    Charge,
++}
++
++/// A bar's level, in percent.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Level {
++    pub kind: Kind,
++    pub percent: u8,
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Dial {
++    pub scale: Scale,
++    /// Where the needle stands on the sweep, in thousandths.
++    pub needle: u16,
++    pub gear: String,
++    /// Manual or automatic, when the gearbox is read.
++    pub manual: Option<bool>,
++    /// The speed, in the units `unit` names.
++    pub speed: u32,
++    pub unit: &'static str,
++    /// A downshift was refused: the gear's ring goes red.
++    pub alert: bool,
++    /// The bars, the first nearest the dial.
++    pub gauges: Vec<Level>,
++}
++
++/// The middle of bar `i`'s width, from the dial's centre.
++fn bar_radius(i: usize) -> f32 {
++    RADIUS + BAR_GAP + BAR / 2.0 + (BAR + BAR_GAP) * i as f32
++}
++
++impl Dial {
++    /// The width of the dial and the bars round it in the panel's units
++    /// before scaling: the bars stand out past the dial's left edge.
++    pub fn width(&self) -> u32 {
++        let out = match self.gauges.len() {
++            0 => 0.0,
++            n => {
++                let readouts = n as f32 * (READOUT_W + READOUT_GAP) + READOUT_GAP - SIZE / 2.0;
++                (bar_radius(n - 1) + BAR / 2.0 - SIZE / 2.0).max(readouts).ceil() + 1.0
++            }
++        };
++        ((SIZE + out) * ZOOM).round() as u32
++    }
++}
++
++type Rgb = [f32; 3];
++
++const DIM: Rgb = [0.17, 0.19, 0.25];
++const TICK: Rgb = [0.82, 0.84, 0.88];
++const BAND: Rgb = [0.93, 0.27, 0.35];
++const NEEDLE: Rgb = [0.96, 0.97, 0.99];
++const GEAR: Rgb = [0.24, 0.90, 0.60];
++const GEAR_ALERT: Rgb = [1.0, 0.30, 0.26];
++const WHITE: Rgb = [240.0 / 255.0, 244.0 / 255.0, 250.0 / 255.0];
++const ZEROS: Rgb = [0.43, 0.45, 0.50];
++const LABEL: Rgb = [176.0 / 255.0, 184.0 / 255.0, 198.0 / 255.0];
++const MANUAL: Rgb = [1.0, 150.0 / 255.0, 60.0 / 255.0];
++const NOS: Rgb = [120.0 / 255.0, 190.0 / 255.0, 1.0];
++const FUEL: Rgb = [1.0, 196.0 / 255.0, 92.0 / 255.0];
++const CHARGE: Rgb = [110.0 / 255.0, 235.0 / 255.0, 140.0 / 255.0];
++const GLASS: Rgb = [0.0, 0.0, 0.0];
++
++fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
++    std::array::from_fn(|n| a[n] + (b[n] - a[n]) * t)
++}
++
++fn smooth(from: f32, to: f32, x: f32) -> f32 {
++    let t = ((x - from) / (to - from)).clamp(0.0, 1.0);
++    t * t * (3.0 - 2.0 * t)
++}
++
++/// 1 inside, 0 outside, a pixel wide edge at `edge` from the shape's middle.
++fn inside(dist: f32, edge: f32) -> f32 {
++    1.0 - smooth(edge - 0.75, edge + 0.75, dist)
++}
++
++/// How far along the scale a direction from the centre is, 0 at its start, 1
++/// at its end; a little below 0 just before its start, above 1 past its end.
++fn along_scale(dx: f32, dy: f32) -> f32 {
++    let mut angle = (dy.atan2(dx) - START).rem_euclid(TAU);
++    if angle > TAU - 0.06 {
++        angle -= TAU;
++    }
++    angle / SWEEP
++}
++
++/// The panel's picture, drawn on.
++struct Canvas<'a> {
++    pixels: &'a mut [[u8; 3]],
++    /// Each pixel's coverage, 255 where it is wholly the picture's: the
++    /// colours are not weighted by it.
++    alpha: &'a mut [u8],
++    width: i32,
++    height: i32,
++}
++
++impl Canvas<'_> {
++    /// `colour` at coverage `alpha` over the pixel at `(x, y)`.
++    fn over(&mut self, x: i32, y: i32, colour: Rgb, alpha: f32) {
++        if alpha <= 0.0 || x < 0 || y < 0 || x >= self.width || y >= self.height {
++            return;
++        }
++        let at = (y * self.width + x) as usize;
++        let a = alpha.min(1.0);
++        let behind = f32::from(self.alpha[at]) / 255.0;
++        let out = a + behind * (1.0 - a);
++        if out <= 0.0 {
++            return;
++        }
++        let under = &mut self.pixels[at];
++        for n in 0..3 {
++            let was = f32::from(under[n]) / 255.0;
++            under[n] = ((colour[n] * a + was * behind * (1.0 - a)) / out * 255.0).round().clamp(0.0, 255.0) as u8;
++        }
++        self.alpha[at] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
++    }
++
++    /// The rectangle from `(x0, y0)` to `(x1, y1)`, its edges anti-aliased.
++    fn rect(&mut self, (x0, y0): (f32, f32), (x1, y1): (f32, f32), colour: Rgb, alpha: f32) {
++        for y in y0.floor() as i32..y1.ceil() as i32 {
++            let high = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).max(0.0);
++            for x in x0.floor() as i32..x1.ceil() as i32 {
++                let wide = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).max(0.0);
++                self.over(x, y, colour, wide * high * alpha);
++            }
++        }
++    }
++
++    /// The polygon of `points` (even-odd), four samples a pixel each way.
++    fn polygon(&mut self, points: &[(f32, f32)], colour: Rgb) {
++        let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
++        for &(x, y) in points {
++            lo = (lo.0.min(x), lo.1.min(y));
++            hi = (hi.0.max(x), hi.1.max(y));
++        }
++        let inside = |px: f32, py: f32| {
++            let mut crossings = 0;
++            for (i, &(ax, ay)) in points.iter().enumerate() {
++                let (bx, by) = points[(i + 1) % points.len()];
++                if (ay > py) != (by > py) && px < ax + (py - ay) / (by - ay) * (bx - ax) {
++                    crossings += 1;
++                }
++            }
++            crossings % 2 == 1
++        };
++        for y in lo.1.floor() as i32..hi.1.ceil() as i32 {
++            for x in lo.0.floor() as i32..hi.0.ceil() as i32 {
++                let mut hit = 0;
++                for sy in 0..4 {
++                    for sx in 0..4 {
++                        hit += u32::from(inside(x as f32 + (sx as f32 + 0.5) / 4.0, y as f32 + (sy as f32 + 0.5) / 4.0));
++                    }
++                }
++                self.over(x, y, colour, hit as f32 / 16.0);
++            }
++        }
++    }
++
++    /// Calls `each` with the pixel, its offset from `centre` and its distance
++    /// from it, for the pixels within a pixel and a half of `radius`.
++    fn disc(&mut self, (cx, cy): (f32, f32), radius: f32, mut each: impl FnMut(&mut Self, i32, i32, f32, f32, f32)) {
++        let reach = radius + 2.0;
++        for y in (cy - reach).floor() as i32..=(cy + reach).ceil() as i32 {
++            for x in (cx - reach).floor() as i32..=(cx + reach).ceil() as i32 {
++                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
++                let r = (dx * dx + dy * dy).sqrt();
++                if r <= radius + 1.5 {
++                    each(self, x, y, dx, dy, r);
++                }
++            }
++        }
++    }
++
++    /// The runs of text one after another, centred on `centre`, their cells'
++    /// top at `top`; a pixel of the font is `size` pixels of the picture, and
++    /// `slant` leans the letters to the right. A glyph's pixels are laid over
++    /// the picture by how much of each of the picture's they cover.
++    fn text(&mut self, runs: &[(&str, Rgb)], centre: f32, top: f32, size: f32, slant: f32) {
++        let cell = CELL_W as f32 * size;
++        let count: usize = runs.iter().map(|(text, _)| text.chars().count()).sum();
++        let mut left = centre - cell * count as f32 / 2.0;
++        for (text, colour) in runs {
++            for c in text.chars() {
++                if c != ' ' {
++                    self.glyph(font::glyph(c), left + size, top, size, slant, *colour);
++                }
++                left += cell;
++            }
++        }
++    }
++
++    fn glyph(&mut self, glyph: [[bool; 10]; 18], left: f32, top: f32, size: f32, slant: f32, colour: Rgb) {
++        let (wide, tall) = (glyph[0].len() as f32, glyph.len() as f32);
++        // A row's baseline: the glyph's fourteenth row; rows above it lean right.
++        let lean = |v: f32| slant * (14.0 - v);
++        let spread = (slant * 14.0 * size).ceil() as i32 + 1;
++        for y in top.floor() as i32..(top + tall * size).ceil() as i32 {
++            let (v0, v1) = ((y as f32 - top) / size, (y as f32 + 1.0 - top) / size);
++            let shift = lean((v0 + v1) / 2.0);
++            for x in left.floor() as i32 - spread..(left + wide * size).ceil() as i32 + spread {
++                let (u0, u1) = ((x as f32 - left) / size - shift, (x as f32 + 1.0 - left) / size - shift);
++                let mut cover = 0.0f32;
++                for (gy, row) in glyph.iter().enumerate().take(v1.ceil().max(0.0) as usize).skip(v0.max(0.0) as usize) {
++                    let high = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
++                    for (gx, &set) in row.iter().enumerate().take(u1.ceil().max(0.0) as usize).skip(u0.max(0.0) as usize) {
++                        if set {
++                            cover += high * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
++                        }
++                    }
++                }
++                self.over(x, y, colour, cover / ((u1 - u0) * (v1 - v0)));
++            }
++        }
++    }
++}
++
++/// Draws `dial` with its top left at `(left, top)` in the picture of
++/// `width` x `height` pixels, a unit before scaling being `k` pixels, in a
++/// panel `canvas` units wide before scaling; the dial stands at its right end.
++pub(super) fn draw(
++    pixels: &mut [[u8; 3]],
++    alpha: &mut [u8],
++    (width, height): (u32, u32),
++    (left, top): (f32, f32),
++    k: f32,
++    canvas: f32,
++    dial: &Dial,
++) {
++    let mut c = Canvas { pixels, alpha, width: width as i32, height: height as i32 };
++    let unit = k * ZOOM;
++    let dial_x = canvas / ZOOM - SIZE;
++    let origin = (left + dial_x * unit, top);
++    let centre = (origin.0 + SIZE * unit / 2.0, origin.1 + SIZE * unit / 2.0);
++    for (i, level) in dial.gauges.iter().enumerate() {
++        bar(&mut c, centre, bar_radius(i) * unit, unit, *level);
++        // Its readout under the dial, the first nearest the dial's middle.
++        let right = (centre.0 - origin.0) / unit - READOUT_GAP - i as f32 * (READOUT_W + READOUT_GAP);
++        readout(&mut c, (origin.0 + (right - READOUT_W) * unit, origin.1 + (SIZE + 4.0) * unit), unit, *level);
++    }
++    face(&mut c, centre, unit, dial);
++}
++
++/// The icon of what a bar measures in the box `ICON` wide and 16 high at
++/// `(x, y)`, then its percent.
++fn readout(c: &mut Canvas, (x, y): (f32, f32), unit: f32, level: Level) {
++    let at = |dx: f32, dy: f32| (x + dx * unit, y + dy * unit);
++    match level.kind {
++        Kind::Nos => {
++            // A bottle: body, neck, cap.
++            c.rect(at(3.0, 5.0), at(11.0, 16.0), NOS, 1.0);
++            c.rect(at(5.5, 2.0), at(8.5, 5.0), NOS, 1.0);
++            c.rect(at(4.5, 0.5), at(9.5, 2.0), NOS, 1.0);
++            c.rect(at(5.0, 8.0), at(9.0, 9.2), GLASS, 0.7);
++        }
++        Kind::Fuel => {
++            // A pump: body with its window, base, hose and nozzle.
++            c.rect(at(1.0, 0.0), at(9.0, 14.0), FUEL, 1.0);
++            c.rect(at(2.5, 2.0), at(7.5, 6.0), GLASS, 0.75);
++            c.rect(at(0.0, 14.0), at(10.0, 16.0), FUEL, 1.0);
++            c.rect(at(9.0, 3.0), at(11.0, 5.0), FUEL, 1.0);
++            c.rect(at(11.0, 3.0), at(13.0, 12.0), FUEL, 1.0);
++            c.rect(at(10.0, 10.5), at(14.0, 12.5), FUEL, 1.0);
++        }
++        Kind::Charge => {
++            let points: Vec<(f32, f32)> =
++                [(9.0, 0.0), (1.0, 9.0), (6.0, 9.0), (4.0, 16.0), (13.0, 6.0), (8.0, 6.0), (11.0, 0.0)].iter().map(|&(dx, dy)| at(dx, dy)).collect();
++            c.polygon(&points, CHARGE);
++        }
++    }
++    let size = 0.5 * unit;
++    let text = format!("{}%", level.percent.min(100));
++    let wide = text.chars().count() as f32 * CELL_W as f32 * size;
++    c.text(&[(&text, WHITE)], x + (ICON + 4.0) * unit + wide / 2.0, y + 3.5 * unit, size, 0.0);
++}
++
++/// How far `(dx, dy)` from the arc's centre is from the arc of radius `rc`
++/// between angles `from` and `to` (round ended).
++fn arc_distance(dx: f32, dy: f32, rc: f32, from: f32, to: f32) -> f32 {
++    let angle = dy.atan2(dx).rem_euclid(TAU);
++    if angle >= from && angle <= to {
++        return ((dx * dx + dy * dy).sqrt() - rc).abs();
++    }
++    let end = |a: f32| ((dx - rc * a.cos()).powi(2) + (dy - rc * a.sin()).powi(2)).sqrt();
++    end(from).min(end(to))
++}
++
++/// A level as a rounded bar of radius `rc` round the dial's `centre`, lit
++/// from the bottom to the level.
++fn bar(c: &mut Canvas, (cx, cy): (f32, f32), rc: f32, unit: f32, level: Level) {
++    let half = BAR * unit / 2.0;
++    let fill = f32::from(level.percent.min(100)) / 100.0;
++    let lit_to = BAR_FROM + (BAR_TO - BAR_FROM) * fill;
++    let reach = rc + half + 2.0;
++    for y in (cy - reach).floor() as i32..=(cy + reach).ceil() as i32 {
++        for x in (cx - reach).floor() as i32..=cx.ceil() as i32 {
++            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
++            let angle = dy.atan2(dx).rem_euclid(TAU);
++            // Clear of the bar's sweep and its round ends.
++            if angle < BAR_FROM - 0.5 || angle > BAR_TO + 0.5 {
++                continue;
++            }
++            let t = ((angle - BAR_FROM) / (BAR_TO - BAR_FROM)).clamp(0.0, 1.0);
++            let lit = match level.kind {
++                Kind::Nos => mix([0.20, 0.45, 1.0], [0.55, 0.85, 1.0], t),
++                _ if t < 0.5 => mix([0.95, 0.20, 0.15], [1.0, 0.75, 0.20], t * 2.0),
++                _ => mix([1.0, 0.75, 0.20], [0.30, 0.90, 0.40], t * 2.0 - 1.0),
++            };
++            c.over(x, y, DIM, inside(arc_distance(dx, dy, rc, BAR_FROM, BAR_TO), half) * 0.65);
++            if level.percent > 0 {
++                c.over(x, y, lit, inside(arc_distance(dx, dy, rc, BAR_FROM, lit_to), half));
++            }
++        }
++    }
++}
++
++/// The dial itself, round `centre`.
++fn face(c: &mut Canvas, centre: (f32, f32), unit: f32, dial: &Dial) {
++    let radius = RADIUS * unit;
++    let ring = radius * 0.97;
++    let top = f32::from(dial.scale.top.max(1));
++    let steps = (top / f32::from(dial.scale.step.max(1))).max(1.0);
++    let red = f32::from(dial.scale.red) / 1000.0;
++    // A faint dark disc behind it all, which keeps the numbers legible.
++    c.disc(centre, radius, |c, x, y, _, _, r| c.over(x, y, GLASS, inside(r, radius * 0.99) * 0.3));
++    // The arc, its band at the end red, and the ticks hanging inside it.
++    c.disc(centre, radius, |c, x, y, dx, dy, r| {
++        if r < ring - 12.0 * unit {
++            return;
++        }
++        let t = along_scale(dx, dy);
++        if !(-0.012..=1.012).contains(&t) {
++            return;
++        }
++        let on_arc = inside((r - ring).abs(), 0.6 * unit);
++        c.over(x, y, if t >= red { BAND } else { TICK }, on_arc);
++        if t >= red && t <= 1.0 {
++            c.over(x, y, BAND, inside((r - ring).abs(), 2.2 * unit));
++        }
++        let seg = t * steps * SUBS;
++        let near = seg.round();
++        if near < 0.0 || near > steps * SUBS {
++            return;
++        }
++        let major = near % SUBS < 0.5;
++        let (length, half, strength) = if major { (10.0, 0.8, 1.0) } else { (5.0, 0.5, 0.7) };
++        let across = (seg - near).abs() * SWEEP / (steps * SUBS) * r;
++        let inner = smooth(ring - length * unit - 0.75, ring - length * unit + 0.75, r);
++        c.over(x, y, TICK, inside(across, half * unit) * inner * (1.0 - smooth(ring - 0.75, ring + 0.75, r)) * strength);
++    });
++    // The numbers inside the ticks.
++    let label = 0.7 * unit;
++    for n in (0..=dial.scale.top).step_by(usize::from(dial.scale.step.max(1))) {
++        let angle = START + SWEEP * f32::from(n) / top;
++        let at = (centre.0 + angle.cos() * radius * 0.72, centre.1 + angle.sin() * radius * 0.72);
++        c.text(&[(&(n / dial.scale.per.max(1)).to_string(), LABEL)], at.0, at.1 - 7.0 * label, label, 0.0);
++    }
++    // The needle, thin, from the gear's ring out to the ticks.
++    let gear_radius = radius * 0.2;
++    let angle = START + SWEEP * f32::from(dial.needle.min(1000)) / 1000.0;
++    let (dir_x, dir_y) = (angle.cos(), angle.sin());
++    let (from, to) = (gear_radius + 2.0 * unit, radius * 0.86);
++    c.disc(centre, radius, |c, x, y, dx, dy, _| {
++        let along = dx * dir_x + dy * dir_y;
++        let across = (dx * dir_y - dy * dir_x).abs();
++        if along > from - 1.0 && along < to + 1.0 && across < 3.0 * unit {
++            let half = (1.1 + (0.6 - 1.1) * ((along - from) / (to - from)).clamp(0.0, 1.0)) * unit;
++            let ends = smooth(from - 0.75, from + 0.75, along) * (1.0 - smooth(to - 0.75, to + 0.75, along));
++            c.over(x, y, NEEDLE, inside(across, half) * ends);
++        }
++    });
++    // The gear in its ring, MAN or AUTO on its left, the units on its right.
++    let colour = if dial.alert { GEAR_ALERT } else { GEAR };
++    c.disc(centre, gear_radius, |c, x, y, _, _, r| c.over(x, y, colour, inside((r - gear_radius).abs(), 1.2 * unit)));
++    c.text(&[(&dial.gear, colour)], centre.0, centre.1 - 7.7 * unit, 1.1 * unit, SLANT);
++    if let Some(manual) = dial.manual {
++        let (text, colour) = if manual { ("MAN", MANUAL) } else { ("AUTO", LABEL) };
++        c.text(&[(text, colour)], centre.0 - radius * 0.46, centre.1 - 3.5 * unit, 0.5 * unit, 0.0);
++    }
++    c.text(&[(dial.unit, LABEL)], centre.0 + radius * 0.46, centre.1 - 3.5 * unit, 0.5 * unit, SLANT);
++    // The speed, three digits, the leading zeros dim.
++    let digits = format!("{:03}", dial.speed.min(9999));
++    let zeros = digits.bytes().take(digits.len() - 1).take_while(|&b| b == b'0').count();
++    let (zeros, rest) = digits.split_at(zeros);
++    c.text(&[(zeros, ZEROS), (rest, WHITE)], centre.0, centre.1 + 22.0 * unit, 1.6 * unit, SLANT);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn dial(needle: u16, gauges: Vec<Level>) -> Dial {
++        Dial {
++            scale: Scale { top: 8000, step: 1000, per: 1000, red: 860 },
++            needle,
++            gear: "3".to_owned(),
++            manual: Some(true),
++            speed: 57,
++            unit: "MPH",
++            alert: false,
++            gauges,
++        }
++    }
++
++    /// The dial drawn at a scale `k` on the panel's background, opaque: its
++    /// size, its pixels and their alpha.
++    fn drawn_on(d: &Dial, k: f32, alpha: u8) -> (Vec<[u8; 3]>, Vec<u8>, u32, u32) {
++        let (w, h) = (((d.width() as f32 + 24.0) * k).ceil() as u32, ((HEIGHT as f32 + 24.0) * k).ceil() as u32);
++        let mut pixels = vec![super::super::BACKGROUND; (w * h) as usize];
++        let mut cover = vec![alpha; (w * h) as usize];
++        draw(&mut pixels, &mut cover, (w, h), (12.0 * k, 12.0 * k), k, d.width() as f32, d);
++        (pixels, cover, w, h)
++    }
++
++    /// Where the dial's centre is in `drawn_on`'s picture at scale `k`, and a
++    /// designed unit in pixels.
++    fn centre_of(d: &Dial, k: f32) -> ((f32, f32), f32) {
++        let unit = k * ZOOM;
++        let dial_x = d.width() as f32 / ZOOM - SIZE;
++        ((12.0 * k + (dial_x + SIZE / 2.0) * unit, 12.0 * k + SIZE / 2.0 * unit), unit)
++    }
++
++    fn drawn(d: &Dial, k: f32) -> (Vec<[u8; 3]>, u32, u32) {
++        let (pixels, _, w, h) = drawn_on(d, k, 255);
++        (pixels, w, h)
++    }
++
++    #[test]
++    fn the_dial_leaves_the_corners_alone() {
++        let (pixels, w, h) = drawn(&dial(500, Vec::new()), 1.0);
++        assert_eq!(pixels[0], super::super::BACKGROUND);
++        assert_eq!(pixels[(w * h) as usize - 1], super::super::BACKGROUND);
++        assert!(pixels.iter().any(|p| *p != super::super::BACKGROUND));
++    }
++
++    #[test]
++    fn the_needle_stands_where_the_value_is() {
++        // Half way, straight up; a quarter of the way, left and a little up.
++        let white_at = |needle: u16, towards: (f32, f32)| {
++            let d = dial(needle, Vec::new());
++            let (pixels, w, _) = drawn(&d, 2.0);
++            let ((cx, cy), unit) = centre_of(&d, 2.0);
++            let radius = RADIUS * unit * 0.45;
++            let p = pixels[((cy + towards.1 * radius) as u32 * w + (cx + towards.0 * radius) as u32) as usize];
++            p.iter().all(|&v| v > 200)
++        };
++        assert!(white_at(500, (0.0, -1.0)));
++        assert!(!white_at(0, (0.0, -1.0)));
++        assert!(white_at(250, (-0.924, -0.383)));
++    }
++
++    #[test]
++    fn the_scale_ends_in_a_red_band() {
++        let d = dial(0, Vec::new());
++        let (pixels, w, _) = drawn(&d, 2.0);
++        let ((cx, cy), unit) = centre_of(&d, 2.0);
++        let ring = RADIUS * unit * 0.97;
++        // Past the red mark, at the ring: the band; short of it: no red.
++        let at = |t: f32| {
++            let a = START + SWEEP * t;
++            pixels[((cy + a.sin() * ring) as u32 * w + (cx + a.cos() * ring) as u32) as usize]
++        };
++        assert!(at(0.95)[0] > 200 && at(0.95)[1] < 120);
++        assert!(at(0.3)[1] > 150);
++    }
++
++    #[test]
++    fn bars_stand_out_left_of_the_dial() {
++        let two = dial(0, vec![Level { kind: Kind::Nos, percent: 50 }, Level { kind: Kind::Fuel, percent: 25 }]);
++        assert!(two.width() > dial(0, Vec::new()).width());
++        let (pixels, w, h) = drawn(&two, 2.0);
++        // The bars are lit left of where the dial begins, at the dial's height.
++        let row = (h / 2 * w) as usize;
++        let reach = ((two.width() - dial(0, Vec::new()).width()) as f32 * 2.0) as usize;
++        assert!(pixels[row..row + 12 * 2 + reach].iter().any(|p| *p != super::super::BACKGROUND));
++    }
++
++    #[test]
++    fn every_scale_draws_without_leaving_the_picture() {
++        for k in [0.5, 0.75, 1.0, 1.5, 2.25, 4.0] {
++            let d = dial(1000, vec![Level { kind: Kind::Charge, percent: 100 }]);
++            let (pixels, w, h) = drawn(&d, k);
++            assert_eq!(pixels.len(), (w * h) as usize);
++        }
++    }
++
++    #[test]
++    fn only_what_is_drawn_has_coverage() {
++        let d = dial(430, vec![Level { kind: Kind::Nos, percent: 64 }, Level { kind: Kind::Fuel, percent: 38 }]);
++        let (_, cover, w, h) = drawn_on(&d, 2.0, 0);
++        assert_eq!(cover[0], 0);
++        assert_eq!(cover[(w * h) as usize - 1], 0);
++        let drawn = cover.iter().filter(|&&a| a > 0).count();
++        let solid = cover.iter().filter(|&&a| a == 255).count();
++        // Some of it is there, and the corners of the dial's square stay clear.
++        assert!(drawn > 2000 && drawn < (w * h) as usize * 3 / 4, "{drawn} of {}", w * h);
++        assert!(solid > 500);
++    }
++
++    #[test]
++    fn each_bar_has_its_icon_and_percent_under_the_dial() {
++        let d = dial(0, vec![Level { kind: Kind::Fuel, percent: 38 }]);
++        let (_, cover, w, h) = drawn_on(&d, 2.0, 0);
++        // The strip under the dial: below its square, left of its middle.
++        let below = 12.0 * 2.0 + SIZE * 2.0 * ZOOM;
++        let rows = (below as usize + 4)..(h as usize - 2);
++        let lit = rows.flat_map(|y| (0..w as usize / 2).map(move |x| (x, y))).filter(|&(x, y)| cover[y * w as usize + x] > 128).count();
++        assert!(lit > 100, "{lit}");
++    }
++
++    /// `LARP_DIAL_PREVIEW=<file>` (a Windows path) with `--ignored`: writes the
++    /// dial as a PPM picture over a stand-in for a road, at the scale
++    /// `LARP_DIAL_SCALE` (default 3), to look at.
++    #[test]
++    #[ignore = "writes a picture to look at"]
++    fn preview() {
++        let Ok(path) = std::env::var("LARP_DIAL_PREVIEW") else { return };
++        let k = std::env::var("LARP_DIAL_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(3.0);
++        let d = dial(430, vec![Level { kind: Kind::Nos, percent: 64 }, Level { kind: Kind::Fuel, percent: 38 }]);
++        let (pixels, cover, w, h) = drawn_on(&d, k, 0);
++        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
++        for (i, (p, a)) in pixels.iter().zip(&cover).enumerate() {
++            // Asphalt: grey, grainy, with a crack across it.
++            let (x, y) = ((i as u32 % w) as f32, (i as u32 / w) as f32);
++            let grain = ((x * 12.9898 + y * 78.233).sin() * 43758.5453).fract().abs() * 22.0;
++            let road = 92.0 + grain - if (y - h as f32 * 0.55).abs() < 2.0 * k { 40.0 } else { 0.0 };
++            let a = f32::from(*a) / 255.0;
++            out.extend(p.iter().map(|&c| (f32::from(c) * a + road * (1.0 - a)).round() as u8));
++        }
++        std::fs::write(path, out).expect("the picture is written");
++    }
++}
+diff --git a/crates/larp-gpu/src/planes.rs b/crates/larp-gpu/src/planes.rs
+index a7b6f5c..67b2759 100644
+--- a/crates/larp-gpu/src/planes.rs
++++ b/crates/larp-gpu/src/planes.rs
+@@ -223,6 +223,22 @@ pub(crate) fn record(
+     plane: &ID3D12Resource,
+     viewed: DXGI_FORMAT,
+     blend: bool,
++) -> bool {
++    record_in(host, list, back, format, plane, viewed, blend, [0, 0], size)
++}
++
++/// [`record`] with the plane drawn stretched over the rectangle of `extent`
++/// pixels with its top left at `at` in `back`, not all of it.
++pub(crate) fn record_in(
++    host: &crate::host::Host,
++    list: &ID3D12GraphicsCommandList,
++    back: &ID3D12Resource,
++    format: DXGI_FORMAT,
++    plane: &ID3D12Resource,
++    viewed: DXGI_FORMAT,
++    blend: bool,
++    at: [i32; 2],
++    extent: [u32; 2],
+ ) -> bool {
+     let Some(pass) = pass(&host.device) else { return false };
+     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
+@@ -249,14 +265,19 @@ pub(crate) fn record(
+         list.SetGraphicsRootDescriptorTable(0, gpu);
+         list.OMSetRenderTargets(1, Some(&target), false, None);
+         list.RSSetViewports(&[D3D12_VIEWPORT {
+-            TopLeftX: 0.0,
+-            TopLeftY: 0.0,
+-            Width: size[0] as f32,
+-            Height: size[1] as f32,
++            TopLeftX: at[0] as f32,
++            TopLeftY: at[1] as f32,
++            Width: extent[0] as f32,
++            Height: extent[1] as f32,
+             MinDepth: 0.0,
+             MaxDepth: 1.0,
+         }]);
+-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
++        list.RSSetScissorRects(&[RECT {
++            left: at[0],
++            top: at[1],
++            right: at[0] + extent[0] as i32,
++            bottom: at[1] + extent[1] as i32,
++        }]);
+         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+         list.DrawInstanced(3, 1, 0, 0);
+     }
+diff --git a/crates/larp-gpu/src/speedometer.rs b/crates/larp-gpu/src/speedometer.rs
+new file mode 100644
+index 0000000..f27d64e
+--- /dev/null
++++ b/crates/larp-gpu/src/speedometer.rs
+@@ -0,0 +1,545 @@
++//! `LARP_SPEEDOMETER=1` (or `mph`; `kmh` for km/h): a box in the bottom right
++//! corner of the output (an overlay panel, [`crate::overlay`]), shown only
++//! while the player is in a vehicle. Off without the switch.
++//!
++//! `LARP_SPEEDOMETER_LAYOUT=dial` (the default) draws a round dial
++//! ([`overlay::Dial`]): a rev counter (numbers in thousands, a red band from
++//! the engine's top speed) where the player's gearbox is read, else a speed
++//! scale; the gear in a ring at its centre, MAN or AUTO and the speed's units
++//! beside it, and the speed always as the large number below. The NOS and
++//! fuel levels are rounded bars curved round its left side. `man6` draws the
++//! box described next.
++//!
++//! The box's layout is Manual 6's own box: the gear big on the left, MANUAL or AUTO
++//! and the rpm on the right, the speed in the chosen units below, and a rev
++//! bar (green, gold from 80 % of the top speed, red from 92 %) along the
++//! bottom. The gear and revs are the player's gearbox as `larp_hle`'s
++//! `manual_gearbox` reads it ([`crate::gearbox`]); where it reads none
++//! (electric cars, bicycles, trains) the gear is a guess from the way the
++//! vehicle goes (D, R or P) and the mode and revs are left out. A downshift
++//! the gearbox refused turns the gear and the mode red. Under the box, a NOS
++//! row once the vehicle aboard has shown NOS, and a fuel or battery row at a
++//! car's wheel once its level has changed in the ride.
++//!
++//! The values are the title's globals, at offsets in its main image found
++//! with a live memory scan (VIctory, 2026-11-29; speed checked against the
++//! title's own speedometer on the mobility scooter, 2026-11-30). They are
++//! for this build of the title; values that cannot be read or a flag other
++//! than 1 hide the box. Read through the kernel (`ReadProcessMemory`), so
++//! an address that is not mapped never faults.
++
++use std::sync::{Mutex, OnceLock, PoisonError};
++use std::time::{Duration, Instant};
++
++use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++use windows_sys::Win32::System::Threading::GetCurrentProcess;
++
++use crate::GearboxShown;
++use crate::overlay::{self, Band, Panel, Row, Span, Tone};
++
++/// The aboard-a-vehicle byte, as an offset in the title's main image: 1 in a
++/// car and in a train's car, 0 on foot.
++const ABOARD: usize = 0x856_87f7;
++/// The speed of the car or train the player is in (f32, metres a second).
++const SPEED: usize = 0x9e2_a960;
++/// The velocity (three f32, metres a second, world axes) whose length is
++/// [`SPEED`].
++const VELOCITY: usize = 0x9e2_a954;
++/// A unit vector along which the player's vehicle faces, in the velocity's
++/// axes: with the velocity driving forward, against it reversing.
++const HEADING: usize = 0x856_8800;
++/// The NOS left in the vehicle (f32, 1 full, 0 empty): 0 in cars without
++/// NOS. No byte says the car has NOS, so the row shows once this is above 0
++/// aboard.
++const NOS: usize = 0x74d_fc8c;
++/// The fuel or battery left in the vehicle driven (f32, 1 full, 0 empty): it
++/// falls only while the car moves and follows the car driven.
++const FUEL: usize = 0x74d_fc80;
++/// 4 in an electric car, 0 in a gas one (seen 6 in one electric car, so this
++/// is a guess that may show a gas row there).
++const ENGINE: usize = 0x74d_fc9c;
++const ENGINE_ELECTRIC: u8 = 4;
++/// 1 while the player is at a car's wheel, 0 on a train: the fuel row shows
++/// only at a wheel.
++const AT_WHEEL: usize = 0x74e_1760;
++/// Faster than any vehicle: a value above it is not a speed.
++const MAX_SPEED: f32 = 150.0;
++/// The gear shows D when the vehicle goes forward faster than this (metres a
++/// second), R when it goes backward faster, else P.
++const MOVING: f32 = 0.1;
++
++/// How often the box is read and made anew, at most.
++const EVERY: Duration = Duration::from_millis(50);
++/// The box's width in characters.
++const COLUMNS: u16 = 14;
++/// Rev bar's height before scaling.
++const BAR: u8 = 8;
++const GREEN: [u8; 3] = [92, 222, 130];
++const GOLD: [u8; 3] = [255, 196, 92];
++const RED: [u8; 3] = [235, 84, 72];
++const ORANGE: [u8; 3] = [255, 150, 60];
++const BLUE: [u8; 3] = [120, 190, 255];
++const WHITE: [u8; 3] = [240, 244, 250];
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Units {
++    Mph,
++    Kmh,
++}
++
++impl Units {
++    fn per_metre_a_second(self) -> f32 {
++        match self {
++            Units::Mph => 2.236_936,
++            Units::Kmh => 3.6,
++        }
++    }
++
++    fn label(self) -> &'static str {
++        match self {
++            Units::Mph => "MPH",
++            Units::Kmh => "KM/H",
++        }
++    }
++
++    /// The dial's scale where the revs are not read: a numbered tick every
++    /// 20, the band red from 72 % of the sweep.
++    fn scale(self) -> overlay::Scale {
++        let top = match self {
++            Units::Mph => 160,
++            Units::Kmh => 260,
++        };
++        overlay::Scale { top, step: 20, per: 1, red: 720 }
++    }
++}
++
++/// The units `LARP_SPEEDOMETER` asks for; none: off.
++fn units() -> Option<Units> {
++    static SET: OnceLock<Option<Units>> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let set = std::env::var("LARP_SPEEDOMETER").unwrap_or_default();
++        let units = match set.trim().to_ascii_lowercase().as_str() {
++            "1" | "mph" => Some(Units::Mph),
++            "kmh" => Some(Units::Kmh),
++            _ => None,
++        };
++        if let Some(units) = units {
++            tracing::info!(?units, "speedometer on (LARP_SPEEDOMETER): drawn while in a vehicle");
++        }
++        units
++    })
++}
++
++/// Which speedometer is drawn (`LARP_SPEEDOMETER_LAYOUT`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Layout {
++    Dial,
++    Man6,
++}
++
++fn layout() -> Layout {
++    static SET: OnceLock<Layout> = OnceLock::new();
++    *SET.get_or_init(|| {
++        let set = std::env::var("LARP_SPEEDOMETER_LAYOUT").unwrap_or_default();
++        match set.trim().to_ascii_lowercase().as_str() {
++            "" | "dial" => Layout::Dial,
++            "man6" => Layout::Man6,
++            other => {
++                tracing::warn!(value = other, "LARP_SPEEDOMETER_LAYOUT: want dial or man6; dial kept");
++                Layout::Dial
++            }
++        }
++    })
++}
++
++/// How much of the way to the value read the needle moves at each reading.
++const NEEDLE_EASE: f32 = 0.5;
++
++/// `size_of::<T>()` bytes of the title's memory at `at`, if they are there.
++fn read<T: Copy + Default>(at: usize) -> Option<T> {
++    let mut value = T::default();
++    let mut got = 0;
++    // SAFETY: reads this process's own memory into `value`; the kernel
++    // reports pages that are not there instead of faulting.
++    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, (&raw mut value).cast(), size_of::<T>(), &mut got) };
++    (ok != 0 && got == size_of::<T>()).then_some(value)
++}
++
++/// A reading that is a plausible speed, metres a second.
++fn plausible_speed(reading: f32) -> Option<f32> {
++    let speed = reading.abs();
++    (speed.is_finite() && speed <= MAX_SPEED).then_some(speed)
++}
++
++/// The vehicle's speed in metres a second, when the player is aboard one.
++fn vehicle_speed(base: usize) -> Option<f32> {
++    if read::<u8>(base + ABOARD)? != 1 {
++        return None;
++    }
++    plausible_speed(read::<f32>(base + SPEED)?)
++}
++
++/// The vehicle's speed along the way it faces (metres a second; below 0
++/// reversing), or None when it cannot be read.
++fn forward_speed(base: usize) -> Option<f32> {
++    let v = read::<[f32; 3]>(base + VELOCITY)?;
++    let h = read::<[f32; 3]>(base + HEADING)?;
++    let d = v[0] * h[0] + v[1] * h[1] + v[2] * h[2];
++    d.is_finite().then_some(d)
++}
++
++/// The gear letter for a speed along the vehicle's heading, and whether
++/// brake/reverse is held: R only going backward with it held (rolling back
++/// without it is D, the gear the car is in).
++fn gear(forward: Option<f32>, speed: f32, reversing: bool) -> char {
++    match forward {
++        Some(f) if f < -MOVING && reversing => 'R',
++        Some(f) if f.abs() > MOVING => 'D',
++        Some(_) => 'P',
++        // No heading: D or P from the speed alone.
++        None if speed > MOVING => 'D',
++        None => 'P',
++    }
++}
++
++/// The gear's text: the car's own gear when its gearbox is read (R; P
++/// standing still in automatic, as the cluster shows it; else the number),
++/// else the guess from the way the vehicle goes.
++fn gear_text(gearbox: Option<GearboxShown>, forward: Option<f32>, speed: f32, reversing: bool) -> String {
++    match gearbox {
++        Some(g) if g.gear == 0 => "R".to_owned(),
++        Some(g) if !g.manual && speed <= MOVING => "P".to_owned(),
++        Some(g) => g.gear.to_string(),
++        None => gear(forward, speed, reversing).to_string(),
++    }
++}
++
++/// How far the revs are to the engine's top speed, 0 to 1; 0 when unknown.
++fn rev_share(gearbox: Option<GearboxShown>) -> f32 {
++    match gearbox {
++        Some(g) if g.redline_rpm > 0 => (g.rpm as f32 / g.redline_rpm as f32).clamp(0.0, 1.0),
++        _ => 0.0,
++    }
++}
++
++/// A share of a track as its 65,535ths.
++fn part(share: f32) -> u16 {
++    (share.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16
++}
++
++/// The rev bar's parts for a share of the top speed: green to 80 %, gold to
++/// 92 %, red above.
++fn rev_parts(share: f32) -> Vec<(u16, [u8; 3])> {
++    let mut parts = vec![(part(share.min(0.8)), GREEN)];
++    if share > 0.8 {
++        parts.push((part(share.min(0.92) - 0.8), GOLD));
++    }
++    if share > 0.92 {
++        parts.push((part(share - 0.92), RED));
++    }
++    parts
++}
++
++fn text(column: u16, text: impl Into<String>, tone: Tone) -> Span {
++    Span { column, text: text.into(), tone }
++}
++
++fn row(band: Band, spans: Vec<Span>) -> Row {
++    Row { band, spans }
++}
++
++/// A row of a level: its label and percent, and a bar under it.
++fn level_rows(label: &str, level: f32, colour: [u8; 3]) -> [Row; 2] {
++    let percent = (level * 100.0).round() as u32;
++    [
++        row(Band::Plain, vec![text(0, label, Tone::Rgb(colour)), text(COLUMNS - 4, format!("{percent:>3}%"), Tone::Rgb(WHITE))]),
++        row(Band::Meter { parts: vec![(part(level), colour)], mark: None, thick: BAR }, Vec::new()),
++    ]
++}
++
++/// What the box is made from, read from the title.
++#[derive(Clone, Copy, Debug)]
++struct Reading {
++    /// Metres a second.
++    speed: f32,
++    forward: Option<f32>,
++    gearbox: Option<GearboxShown>,
++    reversing: bool,
++    /// The NOS level, once the vehicle has shown NOS.
++    nos: Option<f32>,
++    /// The fuel level and whether the car is electric, at a wheel once the
++    /// level has changed in this ride.
++    fuel: Option<(f32, bool)>,
++}
++
++/// The box for a reading.
++fn panel(r: &Reading, units: Units) -> Panel {
++    let alert = r.gearbox.is_some_and(|g| g.refused);
++    let gear_tone = if alert { Tone::Rgb(RED) } else { Tone::Rgb(WHITE) };
++    let mut head = vec![text(0, gear_text(r.gearbox, r.forward, r.speed, r.reversing), gear_tone)];
++    if let Some(g) = r.gearbox {
++        head.push(text(3, if g.manual { "MANUAL" } else { "AUTO" }, if alert { Tone::Rgb(RED) } else { Tone::Rgb(ORANGE) }));
++        head.push(text(COLUMNS - 4, format!("{:>4}", (g.rpm + 5) / 10 * 10), Tone::Value));
++    }
++    let shown = (r.speed * units.per_metre_a_second()).round() as u32;
++    let mut rows = vec![
++        row(Band::Head, head),
++        row(Band::Head, vec![text(0, format!("{shown:>3}"), Tone::Rgb(WHITE)), text(7, units.label(), Tone::Rgb(GREEN))]),
++        row(Band::Meter { parts: rev_parts(rev_share(r.gearbox)), mark: None, thick: BAR }, Vec::new()),
++    ];
++    if let Some(level) = r.nos {
++        rows.extend(level_rows("NOS", level, BLUE));
++    }
++    if let Some((level, electric)) = r.fuel {
++        rows.extend(level_rows(if electric { "CHARGE" } else { "FUEL" }, level, if electric { GREEN } else { GOLD }));
++    }
++    Panel { columns: COLUMNS, rows }
++}
++
++/// The rev counter's scale for an engine whose top speed is `redline` rpm:
++/// thousands numbered, a thousand of room above the redline, where the red
++/// band begins.
++fn rpm_scale(redline: u32) -> overlay::Scale {
++    let thousands = redline.div_ceil(1000).max(3) + 1;
++    // Past 9000 rpm every other thousand is numbered, or the numbers crowd.
++    let (top, step) = if thousands > 9 { (thousands.next_multiple_of(2) * 1000, 2000) } else { (thousands * 1000, 1000) };
++    let top = top.min(u32::from(u16::MAX));
++    overlay::Scale { top: top as u16, step: step as u16, per: 1000, red: (redline as f32 / top as f32 * 1000.0).round() as u16 }
++}
++
++/// What the dial's needle shows and on which scale: the engine's revs where
++/// the player's gearbox is read, else the speed in the units (electric cars,
++/// bicycles and trains have no gearbox read). The flag says which it is.
++fn dial_reading(r: &Reading, units: Units) -> (overlay::Scale, f32, bool) {
++    match r.gearbox.filter(|g| g.redline_rpm >= 1000) {
++        Some(g) => (rpm_scale(g.redline_rpm), g.rpm as f32, true),
++        None => (units.scale(), r.speed * units.per_metre_a_second(), false),
++    }
++}
++
++/// The dial for a reading, on `scale` with its needle at `needle` (the
++/// scale's own units); the speed is always the large number.
++fn dial_panel(r: &Reading, units: Units, scale: overlay::Scale, needle: f32) -> Panel {
++    let mut gauges = Vec::new();
++    if let Some(level) = r.nos {
++        gauges.push(overlay::Level { kind: overlay::Kind::Nos, percent: (level * 100.0).round() as u8 });
++    }
++    if let Some((level, electric)) = r.fuel {
++        let kind = if electric { overlay::Kind::Charge } else { overlay::Kind::Fuel };
++        gauges.push(overlay::Level { kind, percent: (level * 100.0).round() as u8 });
++    }
++    let dial = overlay::Dial {
++        scale,
++        needle: (needle / f32::from(scale.top) * 1000.0).round().clamp(0.0, 1000.0) as u16,
++        gear: gear_text(r.gearbox, r.forward, r.speed, r.reversing),
++        manual: r.gearbox.map(|g| g.manual),
++        speed: (r.speed * units.per_metre_a_second()).round() as u32,
++        unit: units.label(),
++        alert: r.gearbox.is_some_and(|g| g.refused),
++        gauges,
++    };
++    // The dial and its bars as wide as they are, in the grid's columns.
++    let columns = dial.width().div_ceil(12) as u16;
++    Panel { columns, rows: vec![row(Band::Dial(dial), Vec::new())] }
++}
++
++/// What `LARP_SPEEDOMETER_DEMO=1` shows while the player is on foot, to see the
++/// speedometer without a vehicle.
++const DEMO: Reading = Reading {
++    speed: 25.5,
++    forward: Some(25.5),
++    gearbox: Some(GearboxShown { gear: 3, manual: true, rpm: 3400, redline_rpm: 7000, refused: false }),
++    reversing: false,
++    nos: Some(0.64),
++    fuel: Some((0.38, false)),
++};
++
++fn demo() -> bool {
++    static SET: OnceLock<bool> = OnceLock::new();
++    *SET.get_or_init(|| std::env::var("LARP_SPEEDOMETER_DEMO").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// What is kept from one frame to the next.
++#[derive(Default)]
++struct State {
++    last: Option<Instant>,
++    /// The dial's needle, in its scale's units: it eases to the value read.
++    needle: f32,
++    /// Whether that scale is the revs (else the speed): a change puts the
++    /// needle straight at the new value.
++    needle_revs: bool,
++    /// The gearbox as last read this ride: the reading goes stale while the
++    /// game is paused (its physics does not run), and the dial stays on revs.
++    gearbox: Option<GearboxShown>,
++    /// What is shown now; none: hidden.
++    shown: Option<Panel>,
++    nos_seen: bool,
++    /// The fuel level when this ride began, and whether it has changed since.
++    fuel_start: Option<f32>,
++    fuel_seen: bool,
++}
++
++static STATE: Mutex<State> = Mutex::new(State {
++    last: None,
++    needle: 0.0,
++    needle_revs: false,
++    gearbox: None,
++    shown: None,
++    nos_seen: false,
++    fuel_start: None,
++    fuel_seen: false,
++});
++
++impl State {
++    /// What the title says now, if the player is in a vehicle.
++    fn read(&mut self, base: usize) -> Option<Reading> {
++        let Some(speed) = vehicle_speed(base) else {
++            return demo().then_some(DEMO);
++        };
++        let nos = read::<f32>(base + NOS).filter(|l| l.is_finite()).map_or(0.0, |l| l.clamp(0.0, 1.0));
++        self.nos_seen |= nos > 0.0;
++        let fuel = (read::<u8>(base + AT_WHEEL) == Some(1))
++            .then(|| read::<f32>(base + FUEL))
++            .flatten()
++            .filter(|l| l.is_finite())
++            .map(|l| l.clamp(0.0, 1.0))
++            .and_then(|level| {
++                let start = *self.fuel_start.get_or_insert(level);
++                self.fuel_seen |= (level - start).abs() > 1e-4;
++                self.fuel_seen.then_some((level, read::<u8>(base + ENGINE) == Some(ENGINE_ELECTRIC)))
++            });
++        Some(Reading {
++            speed,
++            forward: forward_speed(base),
++            gearbox: self.gearbox(),
++            reversing: crate::brake(),
++            nos: self.nos_seen.then_some(nos),
++            fuel,
++        })
++    }
++
++    /// The player's gearbox now, else as last read this ride, with no
++    /// downshift refused (that flash is gone).
++    fn gearbox(&mut self) -> Option<GearboxShown> {
++        match crate::gearbox() {
++            Some(g) => {
++                self.gearbox = Some(g);
++                Some(g)
++            }
++            None => self.gearbox.map(|g| GearboxShown { refused: false, ..g }),
++        }
++    }
++
++    /// Out of the vehicle: what a ride found is forgotten.
++    fn left(&mut self) {
++        self.gearbox = None;
++        self.needle = 0.0;
++        self.nos_seen = false;
++        self.fuel_start = None;
++        self.fuel_seen = false;
++    }
++}
++
++/// One of the title's frames reached the host's present: the box is made
++/// anew if it changed.
++pub(crate) fn frame() {
++    let Some(units) = units() else { return };
++    let Some(base) = crate::title_image() else { return };
++    let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
++    let now = Instant::now();
++    if state.last.is_some_and(|at| now.duration_since(at) < EVERY) {
++        return;
++    }
++    state.last = Some(now);
++    match state.read(base) {
++        Some(reading) => {
++            let panel = match layout() {
++                Layout::Man6 => panel(&reading, units),
++                Layout::Dial => {
++                    let (scale, value, revs) = dial_reading(&reading, units);
++                    if state.needle_revs != revs {
++                        state.needle = value;
++                        state.needle_revs = revs;
++                    }
++                    state.needle += (value - state.needle) * NEEDLE_EASE;
++                    dial_panel(&reading, units, scale, state.needle)
++                }
++            };
++            if state.shown.as_ref() != Some(&panel) {
++                overlay::show_gauge(panel.clone());
++                state.shown = Some(panel);
++            }
++        }
++        None => {
++            state.left();
++            if state.shown.take().is_some() {
++                overlay::hide_gauge();
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn box_(gear: u8, manual: bool) -> Option<GearboxShown> {
++        Some(GearboxShown { gear, manual, rpm: 3000, redline_rpm: 6000, refused: false })
++    }
++
++    #[test]
++    fn the_gear_is_the_cars_own_when_its_gearbox_is_read() {
++        assert_eq!(gear_text(box_(0, false), Some(1.0), 5.0, false), "R");
++        assert_eq!(gear_text(box_(1, false), None, 0.0, false), "P");
++        assert_eq!(gear_text(box_(1, true), None, 0.0, false), "1");
++        assert_eq!(gear_text(box_(4, false), Some(9.0), 20.0, false), "4");
++    }
++
++    #[test]
++    fn the_gear_follows_the_way_the_vehicle_goes() {
++        assert_eq!(gear(Some(5.0), 5.0, false), 'D');
++        assert_eq!(gear(Some(-5.0), 5.0, true), 'R');
++        assert_eq!(gear(Some(-5.0), 5.0, false), 'D');
++        assert_eq!(gear(Some(0.0), 0.0, false), 'P');
++        assert_eq!(gear(None, 3.0, false), 'D');
++        assert_eq!(gear(None, 0.0, false), 'P');
++    }
++
++    #[test]
++    fn only_plausible_readings_are_speeds() {
++        assert_eq!(plausible_speed(-4.0), Some(4.0));
++        assert_eq!(plausible_speed(f32::NAN), None);
++        assert_eq!(plausible_speed(1.0e6), None);
++    }
++
++    #[test]
++    fn the_rev_bar_is_the_share_of_the_top_speed() {
++        assert_eq!(rev_share(None), 0.0);
++        assert_eq!(rev_share(box_(1, true)), 0.5);
++        let low = rev_parts(0.5);
++        assert_eq!(low.len(), 1);
++        let high = rev_parts(0.95);
++        assert_eq!(high.iter().map(|p| p.1).collect::<Vec<_>>(), [GREEN, GOLD, RED]);
++        let total: u32 = high.iter().map(|p| u32::from(p.0)).sum();
++        assert!(total.abs_diff(u32::from(part(0.95))) <= 2);
++    }
++
++    #[test]
++    fn a_refused_downshift_reddens_the_gear() {
++        let mut g = box_(3, true).expect("a gearbox");
++        g.refused = true;
++        let r = Reading { speed: 10.0, forward: Some(10.0), gearbox: Some(g), reversing: false, nos: None, fuel: None };
++        let p = panel(&r, Units::Mph);
++        assert_eq!(p.rows[0].spans[0].tone, Tone::Rgb(RED));
++        assert_eq!(p.rows.len(), 3);
++    }
++
++    #[test]
++    fn nos_and_fuel_add_rows() {
++        let r = Reading { speed: 0.0, forward: None, gearbox: None, reversing: false, nos: Some(0.5), fuel: Some((0.25, true)) };
++        let p = panel(&r, Units::Kmh);
++        assert_eq!(p.rows.len(), 7);
++        assert_eq!(p.rows[3].spans[0].text, "NOS");
++        assert_eq!(p.rows[5].spans[0].text, "CHARGE");
++    }
++}
+-- 
+2.56.1
+
