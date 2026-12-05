@@ -51,6 +51,8 @@ Any other value stops the launch with a message naming the file and the key. The
 
 `0001` and `0002` belong together: `0002` alone sets switches that an unpatched `larp.exe` ignores.
 
+larp-villain (linked from the top-level README) has GIMZZY's audio, water, mouse and keyboard and Streamline parts together with these features in one tree, if you would rather build from source than patch the package.
+
 ## License note
 
 GIMZZY's license (`COPYRIGHT-GIMZZY.txt` in the package and source) adds a term under section 7(b) of the GPL: the author attribution "GIMZZY" must be preserved in the material GIMZZY added and in the notices it displays (the window title, the "GIMZZY build" line of the F10 menu and the log, and that file), and modified versions must say that they are modified. These patches leave those notices as they were. `0002` adds a line to `README.txt` and a section to `CHANGES.txt` saying that the package is modified. Keep them if you pass the package on. `CHANGES.txt` says the program is the GIMZZY source plus these changes, in a file called `gimzzy-mods.patch`; if you pass a package on, ship `0001` under that name next to the source.

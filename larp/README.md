@@ -4,6 +4,8 @@ First person and the speedometer for [larp-linux](https://radicle.network/nodes/
 
 Checked on `ca8e628` of larp-linux, with `git am` and a release build.
 
+For a build with these already applied, plus mouse and keyboard, TV and phone call audio and more, see [larp-villain](https://github.com/Villain-GH/larp-villain). On AMD (RADV) run larp with the patched vkd3d-proton that larp-linux ships (`VKD3D_FORCE_WAVE32=1`); without it the playable character's face is slack and twitchy.
+
 ## Build and install
 
 Prerequisites: a larp-linux checkout and the build tools its `README-LINUX.md` lists (a Rust toolchain with the `x86_64-pc-windows-msvc` target, `clang-cl`, `lld-link`, `llvm-lib`, an MSVC and Windows SDK sysroot, and `dxc`; `build.sh` can fetch the sysroot and `dxc` as that file describes).

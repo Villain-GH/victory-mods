@@ -6,6 +6,7 @@ Three drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 
 
 The first-person and speedometer features were written for the VIctory fork first. Ports to other builds of the same lineage:
 
+- A full larp build with all of these (and more) already applied, with ready-to-run releases: [larp-villain](https://github.com/Villain-GH/larp-villain). Use it instead of the patch sets if you want the whole thing.
 - larp-linux users: [`larp/`](larp/).
 - The third-party GIMZZY build of larp (Windows): [`gimzzy/`](gimzzy/).
 
