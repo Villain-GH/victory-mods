@@ -1,6 +1,6 @@
 # victory-mods
 
-Two drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 like the fork.
+Three drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 like the fork.
 
 ![First person, with the speedometer and fuel gauge bottom right](docs/first-person-speedometer.png)
 
@@ -9,7 +9,7 @@ Two drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 li
 Apply from the fork's source root, on any branch of the fork:
 
     /path/to/victory-mods/apply.sh                 # both sets
-    /path/to/victory-mods/apply.sh first-person    # or: speedometer
+    /path/to/victory-mods/apply.sh first-person    # or: speedometer, manual-6
 
 Each set applies on its own; both together also apply. The script skips a set the branch already has, skips the speedometer's `VICTORY_PANEL_SCALE` patch if the branch already has the panel scale, and uses `git am -3`. If a set does not apply it aborts and leaves the tree as it was. Build as usual (`./build.sh`).
 
@@ -35,3 +35,16 @@ Notes:
 - Speed readout matches the in-game speedometer on the mobility scooter.
 
 Known issue: the fuel gauge sometimes shows a gas gauge in electric cars (the engine byte is 6 there, not 4).
+
+## manual-6
+
+Manual gearbox from [jackonick/Manual-6](https://github.com/jackonick/Manual-6) (GPL-3.0), plus the speedometer reading its gear and revs. Needs the speedometer set; `apply.sh manual-6` applies that first. Pad only.
+
+The mod drives the game's own gearbox: it holds the gear you pick inside the game's allowed range, so shift time, torque cut and limiter stay native. Only the player's car is touched.
+
+- B+X together: manual or automatic. B tap: up. X tap: down (holding either gives the game its own action back). `VICTORY_MANUAL=1` starts in manual, `VICTORY_MANUAL=0` leaves the mod out. Other variables: see Manual-6's README (`VICTORY_MANUAL_KEYS`, `VICTORY_MANUAL_LOG`).
+- Speedometer: the centre disc shows the car's own gear (R, 1 to n; P standing still in automatic) with MANUAL or AUTO above it, and flashes red when a downshift is refused. `VICTORY_SPEEDOMETER_GAUGE=rpm` turns the dial into a rev counter (red from the engine's top speed); the default is speed in mph or km/h. NOS and fuel gauges are unchanged.
+- Cars without a readable gearbox (electric, bicycle, train) show speed and the old D/R/P guess.
+- The hook checks the game function's bytes and does nothing on a title build other than 1.0.2.1.
+
+Checked: `git am` onto `villain` (with both other sets), `cargo check`, Manual-6's 12 tests, the speedometer tests. Not gameplay-tested.

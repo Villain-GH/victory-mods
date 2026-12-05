@@ -1,6 +1,6 @@
 #!/bin/bash
 # Apply victory-mods to the VIctory fork checked out in the current directory.
-#   apply.sh [first-person|speedometer|all]     (default: all)
+#   apply.sh [first-person|speedometer|manual-6|all]     (default: all)
 # Each set is skipped if the tree already has it. The speedometer's first
 # patch (VICTORY_PANEL_SCALE) is skipped if the tree already has the panel scale.
 set -euo pipefail
@@ -31,9 +31,18 @@ speedometer() {
   echo "speedometer: applied"
 }
 
+# Manual 6 changes the speedometer (gear, rpm), so the speedometer goes first.
+manual_6() {
+  if git grep -q manual_gearbox -- crates; then echo "manual-6: already in this tree"; return; fi
+  speedometer
+  am "$here"/manual-6/*.patch
+  echo "manual-6: applied"
+}
+
 case "${1:-all}" in
   first-person) first_person ;;
   speedometer) speedometer ;;
-  all) first_person; speedometer ;;
-  *) echo "usage: $0 [first-person|speedometer|all]"; exit 2 ;;
+  manual-6) manual_6 ;;
+  all) first_person; manual_6 ;;
+  *) echo "usage: $0 [first-person|speedometer|manual-6|all]"; exit 2 ;;
 esac
