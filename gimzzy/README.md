@@ -57,4 +57,4 @@ GIMZZY's license (`COPYRIGHT-GIMZZY.txt` in the package and source) adds a term 
 
 ## Status
 
-Built, not played. In the GIMZZY source tree, `cargo build --release -p larp` succeeds with `0001` applied, and the dial and speedometer unit tests pass. The patched GIMZZY build has not been played in the game yet, so how the dial and first person look and behave in it is unchecked. GIMZZY's own additions (Streamline frame generation, mouse and keyboard handling and so on) are unrelated to these patches.
+Built, and started under Proton on AMD (RADV) with the patched vkd3d-proton (the `larp/` set's `patches/`, prebuilt DLLs in the larp-villain release). With it the playable character's face and the phone audio work. Without it, on AMD, the face is slack and twitchy: run with the patched `d3d12.dll` and `d3d12core.dll` next to `larp.exe`, `VKD3D_FORCE_WAVE32=1` and `VKD3D_CONFIG=dxr11,no_descriptor_heap`. In the GIMZZY source tree, `cargo build --release -p larp` succeeds with `0001` applied, and the dial and speedometer unit tests pass. First person and the speedometer in this patched build have not been checked on screen.
