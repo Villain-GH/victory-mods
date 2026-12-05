@@ -4,11 +4,30 @@
 
 Three drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 like the fork.
 
-larp-linux users: first person and the same speedometer, ported to larp, are in [`larp/`](larp/).
+The first-person and speedometer features were written for the VIctory fork first. Ports to other builds of the same lineage:
+
+- larp-linux users: [`larp/`](larp/).
+- The third-party GIMZZY build of larp (Windows): [`gimzzy/`](gimzzy/).
+
+## Build and install
+
+| you run | directory | read |
+| --- | --- | --- |
+| the VIctory Linux fork (coasting-villain) | `first-person/`, `speedometer/`, `manual-6/` | this file, below |
+| larp-linux | `larp/` | [`larp/README.md`](larp/README.md) |
+| the GIMZZY build of larp | `gimzzy/` | [`gimzzy/README.md`](gimzzy/README.md) |
+
+### VIctory fork
+
+Prerequisites: a checkout of the fork with its build set up as its own README describes (`./setup.sh` once, which checks for `git`, `cargo`, `rustup`, `clang-cl`, `lld-link` and the other build tools and fetches the Windows SDK headers).
+
+1. Apply, from the fork's source root: `/path/to/victory-mods/apply.sh [first-person|speedometer|manual-6|all]`. `all` (the default) applies first-person and manual-6, and manual-6 pulls in the speedometer set first.
+2. Build: `./build.sh` in the fork's root. It builds the release `victory.exe` at `target/x86_64-pc-windows-msvc/release/victory.exe`. `./run.sh` picks that file up by itself (or the `diag` build if there is no release build), so there is nothing to copy.
+3. Switch the mods on with the `VICTORY_*` variables named below. `run.sh` removes `VICTORY_*` variables inherited from your shell, so give them either on the command line, `./run.sh play VICTORY_FIRST_PERSON=1 VICTORY_SPEEDOMETER=mph`, or as `VICTORY_FIRST_PERSON=1` lines in the fork's `run.conf`.
 
 Apply from the fork's source root, on any branch of the fork:
 
-    /path/to/victory-mods/apply.sh                 # both sets
+    /path/to/victory-mods/apply.sh                 # all three sets
     /path/to/victory-mods/apply.sh first-person    # or: speedometer, manual-6
 
 Each set applies on its own; both together also apply. The script skips a set the branch already has, skips the speedometer's `VICTORY_PANEL_SCALE` patch if the branch already has the panel scale, and uses `git am -3`. If a set does not apply it aborts and leaves the tree as it was. Build as usual (`./build.sh`).
@@ -29,12 +48,17 @@ Tested (user play, 2026-11-30): on foot and in a vehicle, phone (stays first per
 
 Switch: `VICTORY_SPEEDOMETER=1|mph|kmh`.
 
-Round dial, D/R/P disc, digits and units, NOS gauge (cars with NOS only), fuel/battery gauge. Shown aboard a vehicle. Title globals are read live (offsets relative to the title image base): aboard `+0x85687f7`, speed `+0x9e2a960`, heading `+0x8568800`, NOS `+0x74dfc8c`, fuel `+0x74dfc80`.
+Round dial, D/R/P disc, digits and units, NOS bar (cars with NOS only), fuel/battery bar. Shown aboard a vehicle.
+
+The dial layout (see the picture at the top) has the NOS and fuel levels as two rounded bars that curve round the dial's left side: NOS on the inner track, fuel (or charge in electric cars) on the outer one, each lit from its lower end, with the pump or bolt icon, a gas-bottle icon and the percentages under them (`0013`). Manual 6's box layout keeps the older round gauges. Title globals are read live (offsets relative to the title image base): aboard `+0x85687f7`, speed `+0x9e2a960`, heading `+0x8568800`, NOS `+0x74dfc8c`, fuel `+0x74dfc80`.
 
 Notes:
 - `0001` is a prerequisite pulled from the fork: the performance panel is drawn 1.5x by default. `VICTORY_PANEL_SCALE=1` restores the old size.
+- `0010` and `0011` add the round NOS and fuel gauges; `0013` replaces them, in the dial layout, with the bars.
 - `0012` adds a brake/reverse flag in `gameinput.rs` so R shows only when going backward with brake held.
 - Speed readout matches the in-game speedometer on the mobility scooter.
+
+Checked for `0013`: `git am` of the whole chain on the `villain` branch, `cargo test` for the speedometer tests (the shader compile tests included) and a `cargo build`. Not checked on screen in the game: the picture at the top was drawn from the larp implementation of the same design.
 
 Known issue: the fuel gauge sometimes shows a gas gauge in electric cars (the engine byte is 6 there, not 4).
 
@@ -45,9 +69,9 @@ Manual gearbox from [jackonick/Manual-6](https://github.com/jackonick/Manual-6) 
 The mod drives the game's own gearbox: it holds the gear you pick inside the game's allowed range, so shift time, torque cut and limiter stay native. Only the player's car is touched.
 
 - B+X together: manual or automatic. B tap: up. X tap: down (holding either gives the game its own action back). `VICTORY_MANUAL=1` starts in manual, `VICTORY_MANUAL=0` leaves the mod out. Other variables: see Manual-6's README (`VICTORY_MANUAL_KEYS`, `VICTORY_MANUAL_LOG`).
-- Layout: by default the speedometer is Manual 6's own box (`VICTORY_SPEEDOMETER_LAYOUT=man6`): gear big on the left, MANUAL or AUTO and rpm on the right, the speed in mph or km/h below (the original shows rpm only), and a rev bar along the bottom (green, gold from 80% of the engine's top speed, red from 92%); the whole box goes red when a downshift is refused. `VICTORY_SPEEDOMETER_LAYOUT=dial` keeps the round dial.
-- Dial layout: the centre disc shows the car's own gear (R, 1 to n; P standing still in automatic) with MANUAL or AUTO above it, and flashes red when a downshift is refused. `VICTORY_SPEEDOMETER_GAUGE=rpm` turns the dial into a rev counter (red from the engine's top speed); the default is speed in mph or km/h. NOS and fuel gauges are unchanged.
+- Layout: by default the speedometer is Manual 6's own box (`VICTORY_SPEEDOMETER_LAYOUT=man6`): gear big on the left, MANUAL or AUTO and rpm on the right, the speed in mph or km/h below (the original shows rpm only), and a rev bar along the bottom (green, gold from 80% of the engine's top speed, red from 92%); the whole box goes red when a downshift is refused. `VICTORY_SPEEDOMETER_LAYOUT=dial` keeps the round dial. The box keeps the old round NOS and fuel gauges, not the bars.
+- Dial layout: the centre disc shows the car's own gear (R, 1 to n; P standing still in automatic) with MANUAL or AUTO above it, and flashes red when a downshift is refused. `VICTORY_SPEEDOMETER_GAUGE=rpm` turns the dial into a rev counter (red from the engine's top speed); the default is speed in mph or km/h. the NOS and fuel bars are the same as in the plain dial layout.
 - Cars without a readable gearbox (electric, bicycle, train) show speed and the old D/R/P guess.
 - The hook checks the game function's bytes and does nothing on a title build other than 1.0.2.1.
 
-Checked: `cargo check`, Manual-6's 12 tests, the speedometer tests (both shaders compile). Not gameplay-tested; the box's text positions are untested on screen.
+Checked: `cargo check`, Manual-6's 12 tests, the speedometer tests (both shaders compile). The two patches were regenerated on top of speedometer `0013` (same subjects). Not gameplay-tested; the box's text positions are untested on screen.

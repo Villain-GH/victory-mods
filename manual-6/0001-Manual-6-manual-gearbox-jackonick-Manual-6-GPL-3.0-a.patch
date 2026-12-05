@@ -1,7 +1,7 @@
-From e528e0b8f494a40d0bb2148d5a6dc0eeca6dc424 Mon Sep 17 00:00:00 2001
+From f53002115b249cb40332c9197deccad8fa4c7a5c Mon Sep 17 00:00:00 2001
 From: victory-mods <victory-mods@localhost>
 Date: Fri, 4 Dec 2026 18:55:12 -0600
-Subject: [PATCH 1/2] Manual 6 manual gearbox (jackonick/Manual-6, GPL-3.0) and
+Subject: [PATCH 2/3] Manual 6 manual gearbox (jackonick/Manual-6, GPL-3.0) and
  the speedometer reading its gear
 
 Copies Manual-6's manual_gearbox module into victory-hle, installed before the
@@ -30,15 +30,21 @@ diff --git a/Cargo.lock b/Cargo.lock
 index 242397a..034d1cd 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -694,2 +694,3 @@ version = "0.1.0"
+@@ -692,6 +692,7 @@ dependencies = [
+ name = "victory-hle"
+ version = "0.1.0"
  dependencies = [
 + "anyhow",
   "opus-pure",
+  "tempfile",
+  "tracing",
 diff --git a/apps/victory/src/run.rs b/apps/victory/src/run.rs
 index fb9a490..69bcb84 100644
 --- a/apps/victory/src/run.rs
 +++ b/apps/victory/src/run.rs
-@@ -271,2 +271,9 @@ pub fn run(
+@@ -269,6 +269,13 @@ pub fn run(
+     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
+         late.load(file, show).map_err(|e| format!("{e:#}"))
      }));
 +    // Manual 6, the manual gearbox (acts on the player's car in manual mode only;
 +    // VICTORY_MANUAL=0 leaves it out).
@@ -48,11 +54,15 @@ index fb9a490..69bcb84 100644
 +        unsafe { victory_hle::manual_gearbox::install(image.base()) };
 +    }
      // SAFETY: imports are bound; from here on we run title code.
+     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+     let code = main
 diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
-index c7444d2..bfa5a84 100644
+index ef0eaf5..6d50888 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -6,2 +6,10 @@
+@@ -4,6 +4,14 @@
+ //! scale), ticks and their numbers, a needle, and the speed in large digits.
+ //! Off without the switch; independent of the panel (`F3`).
  //!
 +//! With Manual 6 (`victory-hle`'s `manual_gearbox`) the centre disc shows the
 +//! car's own gear (R, 1, 2, ...; P standing still in automatic) with MANUAL
@@ -63,7 +73,11 @@ index c7444d2..bfa5a84 100644
 +//! gearbox Manual 6 reads (electric cars, bicycles, trains).
 +//!
  //! The dial (disc, arc, ticks, needle) is drawn by its own pixel shader, so
-@@ -124,6 +132,7 @@ const COL_LABEL: COLORREF = rgb(176, 184, 198);
+ //! its edges are smooth and the needle moves every frame; the numbers are
+ //! TrueType text painted by GDI into the HUD surface, repainted only when the
+@@ -133,10 +141,11 @@ const NEEDLE_EASE: f32 = 0.25;
+ const COL_WHITE: COLORREF = rgb(240, 244, 250);
+ const COL_LABEL: COLORREF = rgb(176, 184, 198);
  const COL_UNITS: COLORREF = rgb(92, 222, 130);
 +const COL_MANUAL: COLORREF = rgb(255, 150, 60);
  
@@ -73,7 +87,11 @@ index c7444d2..bfa5a84 100644
 +#define RS "RootConstants(num32BitConstants=7, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 +cbuffer Dial : register(b0) { float2 size; float fill; float steps; float red; float red_width; float alert; };
  Texture2D<float4> labels : register(t0);
-@@ -173,5 +182,5 @@ float4 ps(V v) : SV_Target {
+ SamplerState samp : register(s0);
+ 
+@@ -182,9 +191,9 @@ float4 ps(V v) : SV_Target {
+     float t = th / SWEEP;
+     float on_scale = step(t, 1.0);
  
 -    // The arc: lit to the speed, dim past it; red near the top.
 +    // The arc: lit to the value, dim past it; red from `red` over `red_width`.
@@ -81,14 +99,22 @@ index c7444d2..bfa5a84 100644
 -    float3 lit = lerp(float3(0.36, 0.87, 0.51), float3(1.0, 0.30, 0.22), smoothstep(0.72, 0.95, t));
 +    float3 lit = lerp(float3(0.36, 0.87, 0.51), float3(1.0, 0.30, 0.22), smoothstep(red, red + red_width, t));
      over(acc, t <= fill ? lit : float3(0.17, 0.19, 0.25), ring);
-@@ -202,4 +211,4 @@ float4 ps(V v) : SV_Target {
+ 
+     // Ticks: a long one at each numbered step, a short one between.
+@@ -211,8 +220,8 @@ float4 ps(V v) : SV_Target {
+     float half_w = lerp(R * 0.032, R * 0.006, saturate(along / (R * 0.80)));
+     float needle = inside(across, half_w) * step(-R * 0.14, along) * inside(along, R * 0.80);
      over(acc, float3(1.0, 0.38, 0.16), needle);
 -    // The gear disc: white, its letter black.
 -    over(acc, float3(0.95, 0.96, 0.98), inside(r, gear_r));
 +    // The gear disc: white (red while a downshift is refused), its letter black.
 +    over(acc, lerp(float3(0.95, 0.96, 0.98), float3(1.0, 0.30, 0.26), alert), inside(r, gear_r));
      if (r <= gear_r) over(acc, float3(0.0, 0.0, 0.0), la);
-@@ -294,8 +303,8 @@ impl Units {
+ 
+     if (acc.a <= 0.002) discard;
+@@ -370,15 +379,63 @@ impl Units {
+         }
+     }
  
 -    /// The scale's top and the step between numbered ticks.
 -    fn scale(self) -> (u32, u32) {
@@ -103,7 +129,7 @@ index c7444d2..bfa5a84 100644
 +        };
 +        Scale { top, step: 20, per: 1, red: 0.72, red_width: 0.23 }
      }
-@@ -303,2 +312,50 @@ impl Units {
+ }
  
 +/// The dial's scale: 0 to `top`, a numbered tick every `step` (the number is
 +/// the value over `per`), the arc turning red from `red` over `red_width`
@@ -154,7 +180,11 @@ index c7444d2..bfa5a84 100644
 +}
 +
  fn units() -> Option<Units> {
-@@ -375,2 +432,25 @@ fn gear(forward: Option<f32>, speed: f32, reversing: bool) -> char {
+     static SET: OnceLock<Option<Units>> = OnceLock::new();
+     *SET.get_or_init(|| {
+@@ -451,12 +508,38 @@ fn gear(forward: Option<f32>, speed: f32, reversing: bool) -> char {
+     }
+ }
  
 +/// The centre disc's text: the car's own gear when Manual 6 reads its
 +/// gearbox (R; P standing still in automatic, as the cluster shows it; else
@@ -179,8 +209,9 @@ index c7444d2..bfa5a84 100644
 +    scale: Scale,
 +}
 +
+ #[allow(dead_code)] // the Manual 6 box layout (manual-6 set) still draws the round gauges
  pub(super) struct Speedometer {
-@@ -378,4 +458,7 @@ pub(super) struct Speedometer {
+     gpu: Option<GpuHud>,
      failed: bool,
 -    painted: Option<(u32, char)>,
 +    painted: Option<Face>,
@@ -189,21 +220,29 @@ index c7444d2..bfa5a84 100644
 +    /// the car has no gearbox) puts it straight at the new value.
 +    needle_unit: &'static str,
      /// Big digits, units, tick numbers, the gear's letter.
-@@ -456,2 +539,3 @@ impl Speedometer {
+     fonts: Option<[HFONT; 4]>,
+     /// The NOS gauge, once the vehicle aboard has shown NOS; cleared on
+@@ -545,6 +628,7 @@ impl Speedometer {
+             failed: false,
+             painted: None,
              needle: 0.0,
 +            needle_unit: "",
              fonts: None,
-@@ -472,3 +556,3 @@ impl Speedometer {
+             nos_gpu: None,
+             nos_failed: false,
+@@ -564,22 +648,27 @@ impl Speedometer {
+     /// The numbers: tick labels round the dial, the gear's letter in its
+     /// centre, the speed and its units in the open bottom of the dial. Black
      /// is "nothing" to the shader.
 -    fn paint(gdi: &GdiSurface, [big, small, label, gear_font]: [HFONT; 4], value: u32, gear: char, units: Units) {
 +    fn paint(gdi: &GdiSurface, [big, small, label, gear_font]: [HFONT; 4], face: &Face) {
          gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, rgb(0, 0, 0));
-@@ -476,3 +560,3 @@ impl Speedometer {
+         let (cx, cy) = (gdi.w as f32 / 2.0, gdi.h as f32 / 2.0);
          let half = cx.min(cy) * RADIUS;
 -        let (top, step) = units.scale();
 +        let Scale { top, step, per, .. } = face.scale;
          for n in (0..=top).step_by(step as usize) {
-@@ -480,10 +564,15 @@ impl Speedometer {
+             let a = (START_DEG + SWEEP_DEG * n as f32 / top as f32).to_radians();
              let (x, y) = (cx + a.cos() * half * LABEL_RADIUS, cy + a.sin() * half * LABEL_RADIUS);
 -            centred(gdi, label, x.round() as i32, (y - 5.0).round() as i32, &n.to_string(), COL_LABEL);
 +            centred(gdi, label, x.round() as i32, (y - 5.0).round() as i32, &(n / per).to_string(), COL_LABEL);
@@ -223,7 +262,11 @@ index c7444d2..bfa5a84 100644
 +        centred(gdi, big, cx as i32, digits_y, &face.value.to_string(), COL_WHITE);
 +        centred(gdi, small, cx as i32, digits_y + 36, face.unit, COL_UNITS);
      }
-@@ -511,3 +600,13 @@ impl Speedometer {
+ 
+     /// Draws the speedometer onto `back` (in COPY_DEST, left so) when it is
+@@ -603,7 +692,17 @@ impl Speedometer {
+             self.fuel_seen = false;
+             return;
          };
 -        let shown = speed * units.per_metre_a_second();
 +        // The rev counter where the player's gearbox is read, else the speed.
@@ -238,7 +281,11 @@ index c7444d2..bfa5a84 100644
 +            self.needle_unit = unit;
 +        }
          self.needle += (shown - self.needle) * NEEDLE_EASE;
-@@ -534,7 +633,12 @@ impl Speedometer {
+         #[cfg(feature = "diagnostics")]
+         let _ours = crate::replay::record::unrecorded();
+@@ -626,19 +725,31 @@ impl Speedometer {
+             }
+         }
          let Some(gpu) = &mut self.gpu else { return };
 -        let value = shown.round() as u32;
 -        let gear = gear(forward_speed(), speed, crate::brake());
@@ -256,7 +303,9 @@ index c7444d2..bfa5a84 100644
 +            gpu.repaint(|gdi| Self::paint(gdi, fonts, &face));
 +            self.painted = Some(face);
          }
-@@ -544,5 +648,12 @@ impl Speedometer {
+         let draw_w = gpu.w.min(width.saturating_sub(MARGIN_RIGHT as u32 * 2).max(1));
+         let draw_h = gpu.h.min(height.saturating_sub(MARGIN_BOTTOM as u32 * 2).max(1));
+         let x = (width as i32 - draw_w as i32 - MARGIN_RIGHT).max(0);
          let y = (height as i32 - draw_h as i32 - MARGIN_BOTTOM).max(0);
 -        let (top, step) = units.scale();
 -        let fill = (self.needle / top as f32).clamp(0.0, 1.0);
@@ -271,8 +320,12 @@ index c7444d2..bfa5a84 100644
 +            (draw_w, draw_h),
 +            &[draw_w as f32, draw_h as f32, fill, (scale.top / scale.step) as f32, scale.red, scale.red_width, alert],
 +        );
-         let left = self.draw_fuel(host, list, back, (x, y + draw_h as i32), format, fonts[1]);
-@@ -637,3 +748,47 @@ impl Speedometer {
+         self.draw_bars(host, list, back, (x, y), draw_w, format, fonts[1]);
+     }
+ 
+@@ -794,7 +905,51 @@ impl Speedometer {
+ 
+ #[cfg(test)]
  mod tests {
 -    use super::{gear, median_speed};
 +    use super::{Scale, Units, gear, gear_text, median_speed, rpm_scale};
@@ -321,11 +374,15 @@ index c7444d2..bfa5a84 100644
 +        assert_eq!(Units::Kmh.scale().top, 260);
 +    }
  
+     #[test]
+     fn the_gear_follows_the_way_the_vehicle_goes() {
 diff --git a/crates/victory-gpu/src/lib.rs b/crates/victory-gpu/src/lib.rs
 index 54c5824..25082ea 100644
 --- a/crates/victory-gpu/src/lib.rs
 +++ b/crates/victory-gpu/src/lib.rs
-@@ -170,2 +170,35 @@ pub(crate) fn brake() -> bool {
+@@ -168,6 +168,39 @@ pub(crate) fn brake() -> bool {
+     BRAKE_HELD.load(std::sync::atomic::Ordering::Relaxed)
+ }
  
 +/// The player's gearbox as Manual 6 last read it, for the speedometer.
 +#[derive(Clone, Copy, Debug, PartialEq)]
@@ -361,23 +418,33 @@ index 54c5824..25082ea 100644
 +}
 +
  /// Where the title's main image is mapped, once it is.
+ #[cfg_attr(not(windows), allow(dead_code))]
+ pub(crate) fn title_image() -> Option<usize> {
 diff --git a/crates/victory-hle/Cargo.toml b/crates/victory-hle/Cargo.toml
 index eb61437..c225ceb 100644
 --- a/crates/victory-hle/Cargo.toml
 +++ b/crates/victory-hle/Cargo.toml
-@@ -19,2 +19,3 @@ tracing.workspace = true
+@@ -17,6 +17,7 @@ zlib-rs.workspace = true
+ tracing.workspace = true
+ 
  [target.'cfg(windows)'.dependencies]
 +anyhow.workspace = true
  windows-sys = { workspace = true, features = [
+     "Win32_Foundation",
+     "Win32_Globalization",
 diff --git a/crates/victory-hle/src/lib.rs b/crates/victory-hle/src/lib.rs
 index 1318087..57b5b22 100644
 --- a/crates/victory-hle/src/lib.rs
 +++ b/crates/victory-hle/src/lib.rs
-@@ -14,2 +14,4 @@
+@@ -12,6 +12,8 @@
+ //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
+ 
  mod host;
 +#[cfg(windows)]
 +pub mod manual_gearbox; // Manual 6: the player's gearbox (B+X switch; VICTORY_MANUAL)
  mod image_watch;
+ #[cfg(all(windows, feature = "diagnostics"))]
+ pub use victory_gpu::frame_phase;
 diff --git a/crates/victory-hle/src/manual_gearbox/hook.rs b/crates/victory-hle/src/manual_gearbox/hook.rs
 new file mode 100644
 index 0000000..9667815
@@ -1607,7 +1674,9 @@ diff --git a/crates/victory-hle/src/modules/gameinput.rs b/crates/victory-hle/sr
 index 6edd213..939c872 100644
 --- a/crates/victory-hle/src/modules/gameinput.rs
 +++ b/crates/victory-hle/src/modules/gameinput.rs
-@@ -892,2 +892,13 @@ impl State {
+@@ -890,6 +890,17 @@ impl State {
+     ) -> Vec<Event> {
+         let now = now();
          let mut events = std::mem::take(&mut self.pending);
 +        // Manual 6 takes its shift taps and switch out of the real pads.
 +        #[cfg(windows)]
@@ -1621,6 +1690,8 @@ index 6edd213..939c872 100644
 +            })
 +        };
          #[allow(unused_mut)]
+         let mut keys = keys;
+         #[cfg(windows)]
 -- 
 2.56.1
 

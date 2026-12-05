@@ -1,0 +1,280 @@
+From 3896e8228df9e7487ce290cfd2b0968093c868aa Mon Sep 17 00:00:00 2001
+From: villain <villain@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 15:32:47 -0600
+Subject: [PATCH 1/3] Speedometer: the NOS and fuel (or charge) gauges as
+ rounded bars round the dial's left side
+
+A new shader draws two concentric arcs hugging the dial, NOS inside and fuel or charge outside, lit
+from the lower end, with the pump or bolt, the gas bottle and the percentages under them. The dial
+layout uses them; Manual 6's box (manual-6 set) keeps the round gauges.
+---
+ .../victory-gpu/src/host/panel/speedometer.rs | 180 +++++++++++++++++-
+ 1 file changed, 178 insertions(+), 2 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
+index c7444d2..ef0eaf5 100644
+--- a/crates/victory-gpu/src/host/panel/speedometer.rs
++++ b/crates/victory-gpu/src/host/panel/speedometer.rs
+@@ -81,11 +81,22 @@ const MAX_SPEED: f32 = 150.0;
+ 
+ /// Tells this HUD apart from the panel's two (`GpuHud::mode`).
+ const MODE_SPEEDOMETER: u8 = 3;
++#[allow(dead_code)] // the Manual 6 box layout (manual-6 set) still draws the round gauges
+ const MODE_NOS: u8 = 4;
++#[allow(dead_code)] // the Manual 6 box layout (manual-6 set) still draws the round gauges
+ const MODE_FUEL: u8 = 5;
++const MODE_BARS: u8 = 6;
+ /// The NOS gauge's size, and the gap between it and the speedometer.
++#[allow(dead_code)] // the Manual 6 box layout (manual-6 set) still draws the round gauges
+ const NOS_SIZE: (u32, u32) = (92, 92);
++#[allow(dead_code)] // the Manual 6 box layout (manual-6 set) still draws the round gauges
+ const NOS_GAP: i32 = 10;
++/// The NOS and fuel bars of the dial layout: two arcs round the dial's left side, in a surface
++/// of this layout size. It reaches `BARS_LEFT` left of the dial and `BARS_UP` above it; the
++/// dial's centre lies at `(BARS_LEFT + 78, BARS_UP + 78)` in it (the shader's `CENTRE`).
++const BARS_SIZE: (u32, u32) = (80, 180);
++const BARS_LEFT: i32 = 32;
++const BARS_UP: i32 = 12;
+ const COL_NOS: COLORREF = rgb(120, 190, 255);
+ const COL_FUEL: COLORREF = rgb(255, 196, 92);
+ const COL_CHARGE: COLORREF = rgb(110, 235, 140);
+@@ -213,6 +224,7 @@ float4 ps(V v) : SV_Target {
+ /// level left (`fill`), over the same sweep as the speedometer's scale, with
+ /// the GDI label texture (black is nothing) on top. `kind` 0: NOS, blue; 1:
+ /// fuel, red when low to green when full.
++#[allow(dead_code)] // the Manual 6 box layout (manual-6 set) still draws the round gauges
+ const NOS_SHADER_SRC: &str = r#"
+ #define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+ cbuffer Gauge : register(b0) { float2 size; float fill; float kind; };
+@@ -271,6 +283,72 @@ float4 ps(V v) : SV_Target {
+ }
+ "#;
+ 
++/// The NOS bar (inner) and the fuel or charge bar (outer): rounded arcs round the left side of
++/// the dial, lit from their lower end. Constants: the surface's size in pixels, the pixels to a
++/// layout unit, and the two levels (below 0: no bar).
++const BARS_SHADER_SRC: &str = r#"
++#define RS "RootConstants(num32BitConstants=5, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
++cbuffer Bars : register(b0) { float2 size; float k; float nos; float fuel; };
++Texture2D<float4> labels : register(t0);
++SamplerState samp : register(s0);
++
++struct V { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
++
++[RootSignature(RS)]
++V vs(uint id : SV_VertexID) {
++    V v;
++    v.uv = float2((id << 1) & 2, id & 2);
++    v.pos = float4(v.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
++    return v;
++}
++
++// The dial's centre in layout units, and how far each side of 9 o'clock an arc reaches (42 degrees).
++static const float2 CENTRE = float2(110.0, 90.0);
++static const float HALF = 0.7330383;
++static const float THICK = 8.0;
++static const float R_NOS = 86.0;
++static const float R_FUEL = 99.0;
++
++void over(inout float4 acc, float3 col, float a) {
++    float out_a = a + acc.a * (1.0 - a);
++    if (out_a > 0.0) acc.rgb = (col * a + acc.rgb * acc.a * (1.0 - a)) / out_a;
++    acc.a = out_a;
++}
++
++// An arc of `radius` round the dial's centre with rounded ends, lit from its lower end up to `fill`.
++void bar(inout float4 acc, float2 d, float radius, float fill, bool is_nos) {
++    if (fill < 0.0) return;
++    float phi = atan2(d.y, -d.x);
++    float pc = clamp(phi, -HALF, HALF);
++    float2 nearest = radius * float2(-cos(pc), sin(pc));
++    float dist = length(d - nearest) - THICK * 0.5;
++    float cover = saturate(0.5 - dist * k);
++    if (cover <= 0.0) return;
++    float t = (HALF - pc) / (2.0 * HALF);
++    float3 lit = is_nos
++        ? lerp(float3(0.20, 0.45, 1.0), float3(0.55, 0.85, 1.0), t)
++        : (t < 0.5 ? lerp(float3(0.95, 0.20, 0.15), float3(1.0, 0.75, 0.20), t * 2.0)
++                   : lerp(float3(1.0, 0.75, 0.20), float3(0.30, 0.90, 0.40), t * 2.0 - 1.0));
++    bool on = t <= fill;
++    over(acc, on ? lit : float3(0.17, 0.19, 0.25), cover * (on ? 1.0 : 0.85));
++}
++
++[RootSignature(RS)]
++float4 ps(V v) : SV_Target {
++    float2 d = v.uv * size / k - CENTRE;
++    float4 acc = float4(0.0, 0.0, 0.0, 0.0);
++    bar(acc, d, R_NOS, nos, true);
++    bar(acc, d, R_FUEL, fuel, false);
++
++    float4 tx = labels.SampleLevel(samp, v.uv, 0);
++    float la = saturate(max(tx.r, max(tx.g, tx.b)));
++    if (la > 0.0) over(acc, tx.rgb / la, la);
++
++    if (acc.a <= 0.002) discard;
++    return acc;
++}
++"#;
++
+ #[derive(Clone, Copy, Debug)]
+ enum Units {
+     Mph,
+@@ -373,6 +451,7 @@ fn gear(forward: Option<f32>, speed: f32, reversing: bool) -> char {
+     }
+ }
+ 
++#[allow(dead_code)] // the Manual 6 box layout (manual-6 set) still draws the round gauges
+ pub(super) struct Speedometer {
+     gpu: Option<GpuHud>,
+     failed: bool,
+@@ -393,6 +472,10 @@ pub(super) struct Speedometer {
+     /// The fuel level when this ride began, and whether it has changed since.
+     fuel_start: Option<f32>,
+     fuel_seen: bool,
++    /// The dial layout's NOS and fuel bars, and the levels (percent) and fuel kind they show.
++    bars_gpu: Option<GpuHud>,
++    bars_failed: bool,
++    bars_painted: Option<(Option<u32>, Option<(u32, bool)>)>,
+ }
+ 
+ impl Drop for Speedometer {
+@@ -418,6 +501,14 @@ fn pump(gdi: &GdiSurface, cx: i32, cy: i32) {
+     gdi.fill_rect(cx + 3, cy - 9, cx + 7, cy - 7, COL_FUEL);
+ }
+ 
++/// A gas bottle, centred on `cx`, ending above `cy`: cap, neck and body.
++fn bottle(gdi: &GdiSurface, cx: i32, cy: i32) {
++    gdi.fill_rect(cx - 3, cy - 21, cx + 3, cy - 19, COL_NOS);
++    gdi.fill_rect(cx - 2, cy - 19, cx + 2, cy - 15, COL_NOS);
++    gdi.fill_rect(cx - 5, cy - 15, cx + 5, cy - 3, COL_NOS);
++    gdi.fill_rect(cx - 3, cy - 10, cx + 3, cy - 8, rgb(0, 0, 0));
++}
++
+ /// A charging bolt, centred on `cx`, ending above `cy`.
+ fn bolt(gdi: &GdiSurface, cx: i32, cy: i32) {
+     let p = |x: i32, y: i32| POINT { x: cx + x, y: cy + y };
+@@ -464,6 +555,9 @@ impl Speedometer {
+             fuel_painted: None,
+             fuel_start: None,
+             fuel_seen: false,
++            bars_gpu: None,
++            bars_failed: false,
++            bars_painted: None,
+         }
+     }
+ 
+@@ -545,13 +639,77 @@ impl Speedometer {
+         let (top, step) = units.scale();
+         let fill = (self.needle / top as f32).clamp(0.0, 1.0);
+         gpu.composite(host, list, back, (x, y), (draw_w, draw_h), &[draw_w as f32, draw_h as f32, fill, (top / step) as f32]);
+-        let left = self.draw_fuel(host, list, back, (x, y + draw_h as i32), format, fonts[1]);
+-        self.draw_nos(host, list, back, (left, y + draw_h as i32), format, fonts[1]);
++        self.draw_bars(host, list, back, (x, y), draw_w, format, fonts[1]);
++    }
++
++    /// The fuel level (0 to 1) and whether the engine is electric, while at a car's wheel and once
++    /// the level has changed in this ride (as [`Self::draw_fuel`] shows it).
++    fn fuel_shown(&mut self, base: usize) -> Option<(f32, bool)> {
++        if read::<u8>(base + AT_WHEEL) != Some(1) {
++            return None;
++        }
++        let level = read::<f32>(base + FUEL).filter(|l| l.is_finite()).map(|l| l.clamp(0.0, 1.0))?;
++        let start = *self.fuel_start.get_or_insert(level);
++        self.fuel_seen |= (level - start).abs() > 1e-4;
++        self.fuel_seen.then(|| (level, read::<u8>(base + ENGINE) == Some(ENGINE_ELECTRIC)))
++    }
++
++    /// The dial layout's NOS bar (once the vehicle aboard has shown NOS) and fuel or charge bar,
++    /// arcs round the left side of the dial drawn at `(dial_x, dial_y)`, `dial_w` pixels wide.
++    #[allow(clippy::too_many_arguments)]
++    fn draw_bars(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (dial_x, dial_y): (i32, i32), dial_w: u32, format: DXGI_FORMAT, font: HFONT) {
++        let Some(base) = crate::title_image() else { return };
++        let nos = read::<f32>(base + NOS).filter(|l| l.is_finite()).map_or(0.0, |l| l.clamp(0.0, 1.0));
++        self.nos_seen |= nos > 0.0;
++        let nos = self.nos_seen.then_some(nos);
++        let fuel = self.fuel_shown(base);
++        if (nos.is_none() && fuel.is_none()) || self.bars_failed {
++            return;
++        }
++        if self.bars_gpu.as_ref().is_none_or(|g| g.format != format) {
++            std::mem::forget(self.bars_gpu.take());
++            self.bars_gpu = GpuHud::new(host, format, MODE_BARS, BARS_SIZE, BARS_SHADER_SRC);
++            self.bars_failed = self.bars_gpu.is_none();
++            self.bars_painted = None;
++            if self.bars_failed {
++                tracing::warn!("speedometer: the NOS and fuel bars could not be made; not drawn");
++            }
++        }
++        let Some(gpu) = &mut self.bars_gpu else { return };
++        let percent = |l: f32| (l * 100.0).round() as u32;
++        let shown = (nos.map(percent), fuel.map(|(l, electric)| (percent(l), electric)));
++        if self.bars_painted != Some(shown) || !gpu.initialized {
++            gpu.repaint(|gdi| {
++                gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, rgb(0, 0, 0));
++                // Under the arcs' lower ends: the fuel pump or the bolt, and the bottle for NOS,
++                // each with its percentage.
++                let (icon_y, text_y) = (BARS_SIZE.1 as i32 - 3, BARS_SIZE.1 as i32 - 18);
++                if let Some((p, electric)) = shown.1 {
++                    if electric { bolt(gdi, 10, icon_y) } else { pump(gdi, 10, icon_y) }
++                    centred(gdi, font, 28, text_y, &format!("{p}%"), COL_WHITE);
++                }
++                if let Some(p) = shown.0 {
++                    bottle(gdi, 47, icon_y);
++                    centred(gdi, font, 65, text_y, &format!("{p}%"), COL_WHITE);
++                }
++            });
++            self.bars_painted = Some(shown);
++        }
++        let k = dial_w as f32 / SIZE.0 as f32;
++        let x = dial_x - (BARS_LEFT as f32 * k).round() as i32;
++        let y = dial_y - (BARS_UP as f32 * k).round() as i32;
++        if x < 0 || y < 0 {
++            return;
++        }
++        let px_per_unit = gpu.w as f32 / BARS_SIZE.0 as f32;
++        let (nos_fill, fuel_fill) = (nos.unwrap_or(-1.0), fuel.map_or(-1.0, |(l, _)| l));
++        gpu.composite(host, list, back, (x, y), (gpu.w, gpu.h), &[gpu.w as f32, gpu.h as f32, px_per_unit, nos_fill, fuel_fill]);
+     }
+ 
+     /// The fuel gauge, left of the speedometer at `(left, bottom)` (its
+     /// bottom-left corner), while at a car's wheel. Returns the left edge the
+     /// next gauge goes left of: the fuel gauge's, or `left` without it.
++#[allow(dead_code)] // the Manual 6 box layout (manual-6 set) still draws the round gauges
+     fn draw_fuel(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (left, bottom): (i32, i32), format: DXGI_FORMAT, font: HFONT) -> i32 {
+         let Some(base) = crate::title_image() else { return left };
+         if read::<u8>(base + AT_WHEEL) != Some(1) || self.fuel_failed {
+@@ -597,6 +755,7 @@ impl Speedometer {
+ 
+     /// The NOS gauge, left of the speedometer at `(left, bottom)` (its
+     /// bottom-left corner), when the vehicle aboard has shown NOS.
++#[allow(dead_code)] // the Manual 6 box layout (manual-6 set) still draws the round gauges
+     fn draw_nos(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (left, bottom): (i32, i32), format: DXGI_FORMAT, font: HFONT) {
+         let Some(base) = crate::title_image() else { return };
+         let level = read::<f32>(base + NOS).filter(|l| l.is_finite()).map_or(0.0, |l| l.clamp(0.0, 1.0));
+@@ -659,6 +818,23 @@ mod tests {
+         assert_eq!(median_speed([f32::NAN]), None);
+     }
+ 
++    #[test]
++    fn the_bars_shader_compiles() {
++        use windows::core::s;
++        super::super::compile_shader(super::BARS_SHADER_SRC, s!("vs"), s!("vs_5_1")).expect("vs");
++        super::super::compile_shader(super::BARS_SHADER_SRC, s!("ps"), s!("ps_5_1")).expect("ps");
++    }
++
++    #[test]
++    fn the_bars_shader_centres_on_the_dial() {
++        // The dial's centre in the bars' surface: its left reach plus half the dial, and the
++        // rows above it plus half the dial (the shader's CENTRE).
++        let (cx, cy) = (super::BARS_LEFT + super::SIZE.0 as i32 / 2, super::BARS_UP + super::SIZE.1 as i32 / 2);
++        assert!(super::BARS_SHADER_SRC.contains(&format!("CENTRE = float2({cx}.0, {cy}.0)")));
++        // The surface holds the outermost arc and the dial's rows.
++        assert!(super::BARS_SIZE.1 as i32 >= 2 * super::BARS_UP + super::SIZE.1 as i32);
++    }
++
+     #[test]
+     fn the_nos_shader_compiles() {
+         use windows::core::s;
+-- 
+2.56.1
+

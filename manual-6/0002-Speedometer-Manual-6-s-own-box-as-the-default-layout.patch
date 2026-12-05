@@ -1,7 +1,7 @@
-From 3f8667878654ba12f9d574b672761332dae97286 Mon Sep 17 00:00:00 2001
+From 778020e24e09539f07f0f6096b4efee798602ef8 Mon Sep 17 00:00:00 2001
 From: victory-mods <victory-mods@localhost>
 Date: Fri, 4 Dec 2026 19:15:38 -0600
-Subject: [PATCH 2/2] Speedometer: Manual 6's own box as the default layout
+Subject: [PATCH 3/3] Speedometer: Manual 6's own box as the default layout
  (gear, MANUAL/AUTO, rpm, speed in mph/kmh, rev bar);
  VICTORY_SPEEDOMETER_LAYOUT=dial keeps the dial
 
@@ -10,10 +10,12 @@ Subject: [PATCH 2/2] Speedometer: Manual 6's own box as the default layout
  1 file changed, 204 insertions(+), 3 deletions(-)
 
 diff --git a/crates/victory-gpu/src/host/panel/speedometer.rs b/crates/victory-gpu/src/host/panel/speedometer.rs
-index bfa5a84..0b5177e 100644
+index 6d50888..36a551e 100644
 --- a/crates/victory-gpu/src/host/panel/speedometer.rs
 +++ b/crates/victory-gpu/src/host/panel/speedometer.rs
-@@ -6,2 +6,8 @@
+@@ -4,6 +4,12 @@
+ //! scale), ticks and their numbers, a needle, and the speed in large digits.
+ //! Off without the switch; independent of the panel (`F3`).
  //!
 +//! `VICTORY_SPEEDOMETER_LAYOUT=man6` (the default) draws Manual 6's own box
 +//! instead of the dial: the gear big on the left, MANUAL or AUTO and the rpm
@@ -22,13 +24,21 @@ index bfa5a84..0b5177e 100644
 +//! box goes red while a downshift is refused. `dial` is the round dial below.
 +//!
  //! With Manual 6 (`victory-hle`'s `manual_gearbox`) the centre disc shows the
-@@ -133,2 +139,5 @@ const COL_UNITS: COLORREF = rgb(92, 222, 130);
+ //! car's own gear (R, 1, 2, ...; P standing still in automatic) with MANUAL
+ //! or AUTO above it, and flashes red when a downshift is refused.
+@@ -142,6 +148,9 @@ const COL_WHITE: COLORREF = rgb(240, 244, 250);
+ const COL_LABEL: COLORREF = rgb(176, 184, 198);
+ const COL_UNITS: COLORREF = rgb(92, 222, 130);
  const COL_MANUAL: COLORREF = rgb(255, 150, 60);
 +const MODE_MAN6: u8 = 6;
 +/// Manual 6's box, in layout units: 150 by 120 as its own display.
 +const MAN6_SIZE: (u32, u32) = (150, 120);
  
-@@ -444,2 +453,99 @@ fn gear_text(gearbox: Option<crate::GearboxShown>, forward: Option<f32>, speed:
+ const SHADER_SRC: &str = r#"
+ #define RS "RootConstants(num32BitConstants=7, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+@@ -520,6 +529,103 @@ fn gear_text(gearbox: Option<crate::GearboxShown>, forward: Option<f32>, speed:
+     }
+ }
  
 +/// Which speedometer is drawn (`VICTORY_SPEEDOMETER_LAYOUT`).
 +#[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,7 +138,11 @@ index bfa5a84..0b5177e 100644
 +"#;
 +
  /// What the dial's numbers say; the GDI texture is repainted when it changes.
-@@ -463,4 +569,8 @@ pub(super) struct Speedometer {
+ #[derive(Clone, Debug, PartialEq)]
+ struct Face {
+@@ -540,8 +646,12 @@ pub(super) struct Speedometer {
+     /// The unit the needle was last moving in: a change (rpm to speed where
+     /// the car has no gearbox) puts it straight at the new value.
      needle_unit: &'static str,
 -    /// Big digits, units, tick numbers, the gear's letter.
 -    fonts: Option<[HFONT; 4]>,
@@ -139,18 +153,30 @@ index bfa5a84..0b5177e 100644
 +    man_failed: bool,
 +    man_painted: Option<ManFace>,
      /// The NOS gauge, once the vehicle aboard has shown NOS; cleared on
-@@ -541,2 +651,5 @@ impl Speedometer {
+     /// getting out.
+     nos_gpu: Option<GpuHud>,
+@@ -630,6 +740,9 @@ impl Speedometer {
+             needle: 0.0,
+             needle_unit: "",
              fonts: None,
 +            man_gpu: None,
 +            man_failed: false,
 +            man_painted: None,
              nos_gpu: None,
-@@ -556,3 +669,3 @@ impl Speedometer {
+             nos_failed: false,
+             nos_seen: false,
+@@ -648,7 +761,7 @@ impl Speedometer {
+     /// The numbers: tick labels round the dial, the gear's letter in its
+     /// centre, the speed and its units in the open bottom of the dial. Black
      /// is "nothing" to the shader.
 -    fn paint(gdi: &GdiSurface, [big, small, label, gear_font]: [HFONT; 4], face: &Face) {
 +    fn paint(gdi: &GdiSurface, [big, small, label, gear_font, ..]: [HFONT; 6], face: &Face) {
          gdi.fill_rect(0, 0, gdi.w as i32, gdi.h as i32, rgb(0, 0, 0));
-@@ -621,4 +734,11 @@ impl Speedometer {
+         let (cx, cy) = (gdi.w as f32 / 2.0, gdi.h as f32 / 2.0);
+         let half = cx.min(cy) * RADIUS;
+@@ -713,8 +826,15 @@ impl Speedometer {
+                 make_font(10, FW_BOLD.0 as i32, face),
+                 make_font(9, FW_BOLD.0 as i32, face),
                  make_font(15, FW_BOLD.0 as i32, face),
 +                make_font(44, FW_BOLD.0 as i32, face),
 +                make_font(22, FW_BOLD.0 as i32, face),
@@ -162,7 +188,11 @@ index bfa5a84..0b5177e 100644
 +            return;
 +        }
          if self.gpu.as_ref().is_none_or(|g| g.format != format) {
-@@ -662,2 +782,66 @@ impl Speedometer {
+             std::mem::forget(self.gpu.take());
+             self.gpu = GpuHud::new(host, format, MODE_SPEEDOMETER, SIZE, SHADER_SRC);
+@@ -817,6 +937,70 @@ impl Speedometer {
+         gpu.composite(host, list, back, (x, y), (gpu.w, gpu.h), &[gpu.w as f32, gpu.h as f32, px_per_unit, nos_fill, fuel_fill]);
+     }
  
 +    /// Manual 6's box at the bottom-right, then the fuel and NOS gauges left of
 +    /// it. `(speed in the units, units, gearbox, speed in metres a second)`.
@@ -229,7 +259,11 @@ index bfa5a84..0b5177e 100644
 +    }
 +
      /// The fuel gauge, left of the speedometer at `(left, bottom)` (its
-@@ -823,2 +1007,19 @@ mod tests {
+     /// bottom-left corner), while at a car's wheel. Returns the left edge the
+     /// next gauge goes left of: the fuel gauge's, or `left` without it.
+@@ -912,6 +1096,23 @@ mod tests {
+         Some(GearboxShown { gear, manual, rpm: 3000, redline_rpm: 6000, refused: false })
+     }
  
 +    #[test]
 +    fn the_man6_shader_compiles() {
@@ -249,6 +283,8 @@ index bfa5a84..0b5177e 100644
 +    }
 +
      #[test]
+     fn the_gear_is_the_cars_own_when_its_gearbox_is_read() {
+         assert_eq!(gear_text(box_(3, true), Some(5.0), 5.0, false), "3");
 -- 
 2.56.1
 

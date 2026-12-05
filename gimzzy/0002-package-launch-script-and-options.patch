@@ -1,0 +1,74 @@
+--- a/bin/launch.ps1
++++ b/bin/launch.ps1
+@@ -59,7 +59,7 @@
+ 
+ # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
+ $ini = Join-Path $here 'options.ini'
+-$opt = @{ frame_rate = '60'; stream_budget = 'default'; recording_threads = 'default'; audio_reverb = 'on'; audio_gain = 'default'; keyboard = 'on'; mouse_sensitivity = 'default'; shader_wait = 'full' }
++$opt = @{ frame_rate = '60'; stream_budget = 'default'; recording_threads = 'default'; audio_reverb = 'on'; audio_gain = 'default'; keyboard = 'on'; mouse_sensitivity = 'default'; shader_wait = 'full'; first_person = 'on'; speedometer = 'mph' }
+ if (Test-Path $ini) {
+     foreach ($line in Get-Content $ini) {
+         $t = ($line -replace '[;#].*$', '').Trim()
+@@ -87,6 +87,8 @@
+ if ($opt['mouse_sensitivity'] -notmatch '^(default|0\.[0-9]{1,6})$') { throw "${ini}: mouse_sensitivity is default or a number as 0.0015, not $($opt['mouse_sensitivity'])" }
+ 
+ if ($opt['shader_wait'] -notin 'full', 'skip') { throw "${ini}: shader_wait is full or skip, not $($opt['shader_wait'])" }
++if ($opt['first_person'] -notin 'on', 'off') { throw "${ini}: first_person is on or off, not $($opt['first_person'])" }
++if ($opt['speedometer'] -notin 'mph', 'kmh', 'off') { throw "${ini}: speedometer is mph, kmh or off, not $($opt['speedometer'])" }
+ 
+ # Only these switches: none taken over from the shell this is started in.
+ Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
+@@ -111,6 +113,9 @@
+ if ($opt['keyboard'] -eq 'on') { $env:LARP_KEYBOARD = '1' }
+ if ($opt['mouse_sensitivity'] -ne 'default') { $env:LARP_MOUSE_SENS = $opt['mouse_sensitivity'] }
+ if ($opt['shader_wait'] -eq 'skip') { $env:LARP_PIPELINE_WAIT = '0' }
++# first-person and speedometer mods (victory-mods, larp/)
++if ($opt['first_person'] -eq 'on') { $env:LARP_FIRST_PERSON = '1' }
++if ($opt['speedometer'] -ne 'off') { $env:LARP_SPEEDOMETER = $opt['speedometer'] }
+ if ($Resolution) { $env:LARP_RESOLUTION = $Resolution }
+ $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
+ $env:LARP_FSR_PATH = Join-Path $bin 'fsr'
+--- a/options.ini
++++ b/options.ini
+@@ -30,3 +30,9 @@
+ 
+ ; Compiling pipelines at the start: full, or skip (play at once; expect stutter until done).
+ shader_wait = full
++
++; First person (the game's View button gets a fourth step, first person): on or off.
++first_person = on
++; The speedometer when you drive: mph, kmh or off. A round dial with the gear, the speed in big
++; digits, and NOS and fuel (or charge) bars curving round its left side.
++speedometer = mph
+--- a/README.txt
++++ b/README.txt
+@@ -1,4 +1,6 @@
+ larp, GIMZZY build, for GTA VI, Xbox Series files.
++This package is modified: first person and a speedometer are added (see CHANGES.txt; options.ini
++first_person and speedometer).
+ 
+ 1. configure.cmd     once: asks for the game's folder (the one with game_scarlett_master.exe).
+                      Then asks where the shader cache goes. Run it again to change either.
+--- a/CHANGES.txt
++++ b/CHANGES.txt
+@@ -3,6 +3,20 @@
+ build is the gimzzy-larp-src folder, offered with this download. See
+ COPYRIGHT-GIMZZY.txt, CREDITS.txt and THIRD-PARTY-NOTICES.txt.
+ 
++ADDED IN THIS MODIFIED PACKAGE (victory-mods, not GIMZZY's work; GPL-3.0-or-later)
++- First person: the game's View button gets a fourth step, first person
++  (options.ini first_person = on, or LARP_FIRST_PERSON=1)
++- Speedometer when driving: a round dial (RPM scale where the gearbox is read, else speed),
++  gear in the centre, speed in big digits, and NOS and fuel (or charge) bars round the
++  dial's left side; transparent, scaled with the game's UI
++  (options.ini speedometer = mph, kmh or off, or LARP_SPEEDOMETER)
++- AMD cards: the host view heap is always the portable 1,000,000 views, so the world is no
++  longer black (LARP_VIEW_HEAP=uncapped brings back the larger heap)
++- The program in bin\larp.exe is GIMZZY's source plus these changes (the source patch is
++  gimzzy-mods.patch here, gimzzy/0001-first-person-and-speedometer-for-gimzzy-larp-src.patch
++  in victory-mods)
++- GIMZZY's notices stay as they were; this package is a modified version of GIMZZY's build
++
+ FIXES
+ - TV and phone call audio
+ - 1440p output
