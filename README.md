@@ -2,13 +2,22 @@
 
 <p align="center"><img src="docs/speedometer-dial.png" alt="The speedometer dial: rev scale, gear, speed, and the NOS and fuel bars around its left side" width="420"></p>
 
-Three drop-in patch sets for the VIctory Linux fork (coasting-villain). GPL-3.0 like the fork.
+Drop-in patch sets for the VIctory Linux fork (coasting-villain), larp-linux and the GIMZZY build of larp. GPL-3.0 like the fork.
 
 The first-person and speedometer features were written for the VIctory fork first. Ports to other builds of the same lineage:
 
 - A full larp build with all of these (and more) already applied, with ready-to-run releases: [larp-villain](https://github.com/Villain-GH/larp-villain). Use it instead of the patch sets if you want the whole thing.
-- larp-linux users: [`larp/`](larp/).
-- The third-party GIMZZY build of larp (Windows): [`gimzzy/`](gimzzy/).
+- larp-linux users: [`larp/`](larp/): first person (now also for a view the game forces, and without the phone-call blur) and the speedometer.
+- The third-party GIMZZY build of larp (Windows), now **4.0.4**: [`gimzzy/`](gimzzy/): first person, the speedometer and Manual 6, as three patches for its source. The patches for the older 2.0.0 are kept in [`gimzzy/2.0.0/`](gimzzy/2.0.0/).
+
+## New in 0.3.0
+
+- **First person, phone calls:** with the phone at the face in first person the game pulled its depth of field to about 12 cm and blurred the whole world. It is now kept in focus (third person was never affected). In `larp/` as `0005`, in `gimzzy/` inside `0001`.
+- **First person, the apartment:** View did nothing in a place where the game forces a view; it now enters and leaves first person there too (`larp/` `0004`, `gimzzy/` `0001`).
+- **GIMZZY 4.0.4:** the `gimzzy/` set is rebuilt for 4.0.4 (first person, speedometer and Manual 6 as three patches). GIMZZY 4.0.4 has a first-person view of its own (the `first_person` option, F6); while ours is on, that one is switched off, as both write the game's view mode.
+- A new first-person screenshot.
+
+Not changed: in first person the camera is still limited in pitch while on the phone.
 
 ## Build and install
 
@@ -16,7 +25,7 @@ The first-person and speedometer features were written for the VIctory fork firs
 | --- | --- | --- |
 | the VIctory Linux fork (coasting-villain) | `first-person/`, `speedometer/`, `manual-6/` | this file, below |
 | larp-linux | `larp/` | [`larp/README.md`](larp/README.md) |
-| the GIMZZY build of larp | `gimzzy/` | [`gimzzy/README.md`](gimzzy/README.md) |
+| the GIMZZY build of larp (4.0.4) | `gimzzy/` | [`gimzzy/README.md`](gimzzy/README.md) |
 
 ### VIctory fork
 

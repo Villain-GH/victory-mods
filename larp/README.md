@@ -2,7 +2,7 @@
 
 First person and the speedometer for [larp-linux](https://radicle.network/nodes/iris.radicle.network/rad:z2tadPKSM3uTodtWFW6Fxwco7aksS) (the larp Windows-compat layer, Linux fork), GPL-3.0 like larp.
 
-Checked on `ca8e628` of larp-linux, with `git am` and a release build.
+Checked on `ca8e628` of larp-linux, with `git am` and a release build. `0004` and `0005` (version 0.3.0) were checked with `git am` on top of `0003`, `cargo check` of the workspace and the loader's tests; the same code was played in a GIMZZY 4.0.4 tree.
 
 For a build with these already applied, plus mouse and keyboard, TV and phone call audio and more, see [larp-villain](https://github.com/Villain-GH/larp-villain). On AMD (RADV) run larp with the patched vkd3d-proton that larp-linux ships (`VKD3D_FORCE_WAVE32=1`); without it the playable character's face is slack and twitchy.
 
@@ -23,6 +23,8 @@ Prerequisites: a larp-linux checkout and the build tools its `README-LINUX.md` l
 | `0001` | AMD: the host view heap is always the portable 1,000,000 views. The replacement shaders have that heap's slots built in; with the larger heap on RDNA the world came out black. `LARP_VIEW_HEAP=uncapped` keeps the larger one. |
 | `0002` | First person as View's fourth step. Switch: `LARP_FIRST_PERSON=1` (off by default, off leaves the title untouched). |
 | `0003` | Speedometer. Switch: `LARP_SPEEDOMETER=1\|mph\|kmh`. |
+| `0004` | First person where the game forces a view (the apartment): View did nothing there; it now enters and leaves first person. Updates `0002`'s file. |
+| `0005` | First person: a phone call keeps the world in focus. With the phone at the face the game pulls its depth of field to about 12 cm and blurs everything (third person is not affected); while that is so the focus is made far. Started with `LARP_FIRST_PERSON=1`. |
 
 ## speedometer
 

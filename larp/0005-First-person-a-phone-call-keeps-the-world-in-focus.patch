@@ -1,0 +1,122 @@
+From 2fd58613e999bb90f6c302d5c4a3f0732a57e664 Mon Sep 17 00:00:00 2001
+From: villain <villain@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 15:47:35 -0600
+Subject: [PATCH 5/5] First person: a phone call keeps the world in focus
+
+---
+ crates/larp-loader/src/first_person.rs |  8 +++
+ crates/larp-loader/src/lib.rs          |  1 +
+ crates/larp-loader/src/phone_focus.rs  | 70 ++++++++++++++++++++++++++
+ 3 files changed, 79 insertions(+)
+ create mode 100644 crates/larp-loader/src/phone_focus.rs
+
+diff --git a/crates/larp-loader/src/first_person.rs b/crates/larp-loader/src/first_person.rs
+index c800c62..8d4f9ef 100644
+--- a/crates/larp-loader/src/first_person.rs
++++ b/crates/larp-loader/src/first_person.rs
+@@ -262,6 +262,14 @@ pub unsafe fn apply_asked(base: usize, size: usize) -> Option<Hooked> {
+         Hooked::Done => {
+             tracing::info!(site = %site, "first person (LARP_FIRST_PERSON): View's fourth step, by the title's own toggle");
+             println!("first person: the title's toggle answers View after the farthest camera");
++            // The same build: the phone call's blur (`phone_focus`).
++            match crate::phone_focus::start(base, size) {
++                Ok(()) => println!("first person: the call keeps the world in focus"),
++                Err(why) => {
++                    tracing::warn!(why, "first person: the phone focus watch did not start");
++                    println!("first person: the call's focus not changed ({why})");
++                }
++            }
+         }
+         Hooked::Differs => {
+             tracing::warn!(site = %site, "first person (LARP_FIRST_PERSON): not patched, the title's bytes are not the ones expected (another build?)");
+diff --git a/crates/larp-loader/src/lib.rs b/crates/larp-loader/src/lib.rs
+index cb620ba..32c6ade 100644
+--- a/crates/larp-loader/src/lib.rs
++++ b/crates/larp-loader/src/lib.rs
+@@ -25,6 +25,7 @@ mod console_insn;
+ mod crash;
+ mod detour;
+ pub mod first_person;
++pub mod phone_focus;
+ pub mod haptics;
+ mod hooks;
+ mod pad_audio;
+diff --git a/crates/larp-loader/src/phone_focus.rs b/crates/larp-loader/src/phone_focus.rs
+new file mode 100644
+index 0000000..75c6fe4
+--- /dev/null
++++ b/crates/larp-loader/src/phone_focus.rs
+@@ -0,0 +1,70 @@
++//! The phone call's blur in first person.
++//!
++//! With the phone at the face (a call answered, first person) the title pulls the depth of field's
++//! focus distance to about 0.12 m, which blurs the whole world; in third person the phone is far
++//! from the camera and nothing blurs. The focus distance is kept in several copies; these seven
++//! are in the title image's data, so they are at the same address in every run of this build (found
++//! by moving Photo Studio's focus distance slider, 0.20 to 20 m, and following the number). Their
++//! values: 0.25 to 0.85 m while playing, about 0.7 m with the phone up and ringing, about 0.12 m
++//! with it at the face.
++//!
++//! While a copy is below [`NEAR`] it is made [`FAR`] (Photo Studio's largest): the world stays
++//! sharp through the call; the phone's screen, up and ringing, keeps the title's focus. Where the
++//! title writes the copies was not found, so a thread of ours watches them (every millisecond,
++//! seven floats).
++
++use std::time::Duration;
++
++/// The copies' offsets in the title image.
++const COPIES: [usize; 7] = [0x919_9b00, 0x919_9c00, 0x91a_b950, 0x91a_ba50, 0xa02_cfb4, 0xa94_d8e4, 0xa94_d994];
++/// Below this (metres) a copy is the call's: Photo Studio's smallest is 0.20.
++const NEAR: f32 = 0.19;
++/// What such a copy is made (metres).
++const FAR: f32 = 20.0;
++
++/// What a copy holding `now` is made, if it is to be changed.
++fn made(now: f32) -> Option<f32> {
++    (now > 0.0 && now < NEAR).then_some(FAR)
++}
++
++/// Starts the watch over the image of `size` bytes at `base`. Call only for the build the offsets are
++/// of (the first-person hook has just checked its bytes), with the image staying mapped.
++pub fn start(base: usize, size: usize) -> Result<(), String> {
++    if COPIES.iter().any(|&at| at + 4 > size) {
++        return Err("outside the image".into());
++    }
++    let copies = COPIES.map(|at| base + at);
++    let watch = move || loop {
++        for at in copies {
++            let copy = at as *mut f32;
++            // SAFETY: a float in the image's writable data (inside the image, checked above), which
++            // the title's threads write as well; a torn or stale read only skips one pass.
++            unsafe {
++                if let Some(far) = made(copy.read_volatile()) {
++                    copy.write_volatile(far);
++                }
++            }
++        }
++        std::thread::sleep(Duration::from_millis(1));
++    };
++    std::thread::Builder::new().name("larp-phone-focus".into()).spawn(watch).map(|_| ()).map_err(|e| e.to_string())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn only_the_calls_close_focus_is_made_far() {
++        assert_eq!(made(0.12), Some(FAR));
++        assert_eq!(made(0.1175), Some(FAR));
++        // Playing, the phone ringing, Photo Studio's smallest and its largest: left as they are.
++        for now in [0.25, 0.73, 0.84, 0.20, 20.0, 1000.0] {
++            assert_eq!(made(now), None, "{now}");
++        }
++        // Unset or not a number.
++        assert_eq!(made(0.0), None);
++        assert_eq!(made(f32::NAN), None);
++        assert_eq!(made(-1.0), None);
++    }
++}
+-- 
+2.56.1
+
