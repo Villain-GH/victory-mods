@@ -8,9 +8,20 @@ The first-person and speedometer features were written for the VIctory fork firs
 
 - A full larp build with all of these (and more) already applied, with ready-to-run releases: [larp-villain](https://github.com/Villain-GH/larp-villain). Use it instead of the patch sets if you want the whole thing.
 - larp-linux users: [`larp/`](larp/): first person (now also for a view the game forces, and without the phone-call blur) and the speedometer.
-- The third-party GIMZZY build of larp (Windows), now **4.0.4**: [`gimzzy/`](gimzzy/): first person, the speedometer and Manual 6, as three patches for its source. The patches for the older 2.0.0 are kept in [`gimzzy/2.0.0/`](gimzzy/2.0.0/).
+- The third-party GIMZZY build of larp (Windows), now **4.5.1**: [`gimzzy/`](gimzzy/): the full package as four patches for its source: first person, the first-person driving camera, the speedometer and Manual 6 with its clutch. The patches for 4.0.4 are kept in [`gimzzy/4.0.4/`](gimzzy/4.0.4/), for the older 2.0.0 in [`gimzzy/2.0.0/`](gimzzy/2.0.0/).
 
-## New in 0.3.0
+## New in 0.4.0
+
+The GIMZZY set is now released as one full package for **4.5.1**: first person, the first-person driving camera, the speedometer and Manual 6.
+
+- **First-person driving camera, by Stygia** ([fp-drivecam](https://github.com/reqlay/fp-drivecam)): in first person in a vehicle the camera moves with the car. Braking, acceleration, cornering, road bumps, impacts and landings move the head; there is look-ahead into turns, drift slip, a levelled or leaned horizon on bikes, quads and boats, and G-load and horizon stabilisation in planes and helicopters. It is `gimzzy/0003`, reimplemented with Stygia's permission; settings in `fp-drivecam.ini` next to `larp.exe`, `LARP_FP_DRIVECAM=0` leaves it out.
+- **Manual 6 clutch (new):** in manual, hold **LB** to disengage the drive: the engine revs freely and no torque reaches the wheels. `LARP_MANUAL_CLUTCH=<button>` picks another button and `off` removes the clutch. Manual 6 is brought up to jackonick's 2026-12-06 version, which also makes it act only while you sit in a vehicle (shift taps were taken on foot beside a parked car).
+- **First person, speaker phone:** a call held out on speaker (the phone at 30 to 40 cm) blurred the world too; it is now kept in focus. Reading texts is left as the game has it.
+- **GIMZZY 4.5.1:** the `gimzzy/` set is rebuilt for 4.5.1, in four patches (`0001` first person, `0002` speedometer, `0003` driving camera, `0004` Manual 6). The 4.0.4 set moved to `gimzzy/4.0.4/`.
+
+Not changed: in first person the camera is still limited in pitch while on the phone, and at an ATM the camera stays in first person. The VIctory fork and larp-linux sets are not changed in this release.
+
+## Earlier: 0.3.0
 
 - **First person, phone calls:** with the phone at the face in first person the game pulled its depth of field to about 12 cm and blurred the whole world. It is now kept in focus (third person was never affected). In `larp/` as `0005`, in `gimzzy/` inside `0001`.
 - **First person, the apartment:** View did nothing in a place where the game forces a view; it now enters and leaves first person there too (`larp/` `0004`, `gimzzy/` `0001`).
@@ -25,7 +36,7 @@ Not changed: in first person the camera is still limited in pitch while on the p
 | --- | --- | --- |
 | the VIctory Linux fork (coasting-villain) | `first-person/`, `speedometer/`, `manual-6/` | this file, below |
 | larp-linux | `larp/` | [`larp/README.md`](larp/README.md) |
-| the GIMZZY build of larp (4.0.4) | `gimzzy/` | [`gimzzy/README.md`](gimzzy/README.md) |
+| the GIMZZY build of larp (4.5.1) | `gimzzy/` | [`gimzzy/README.md`](gimzzy/README.md) |
 
 ### VIctory fork
 
