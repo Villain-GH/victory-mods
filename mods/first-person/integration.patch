@@ -1,0 +1,82 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 10ad18f..e648bfa 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -188,6 +188,15 @@ pub fn run(
+     crate::hooks::speech(&hash, image.base());
+     crate::hooks::video_planes(&hash, image.base());
+     crate::heap_events::heap_events(&hash, image.base());
++    // First person as a fourth View step (LARP_FIRST_PERSON=1; off: the title is not touched).
++    let size = image.info().size_of_image as usize;
++    // SAFETY: the image stays mapped and nothing of it has run yet.
++    if unsafe { larp_loader::first_person::apply_asked(image.base(), size) } == Some(larp_loader::first_person::Hooked::Done) {
++        // GIMZZY's own first-person view (the `first_person` option, F6) writes the same view mode:
++        // with ours in, it stays off.
++        larp_hle::firstperson::disable();
++        println!("first person: GIMZZY's own first-person view is off (View's fourth step is in)");
++    }
+     // `LARP_GRAPH_NODES=report` (unset: nothing placed): which node or child
+     // job a long task-graph join waited for. Report only. Also places
+     // `LARP_JOIN_WAKE=report|1|all` (unset: nothing placed), which shares
+diff --git a/crates/larp-hle/src/firstperson.rs b/crates/larp-hle/src/firstperson.rs
+index 3de8908..c504876 100644
+--- a/crates/larp-hle/src/firstperson.rs
++++ b/crates/larp-hle/src/firstperson.rs
+@@ -14,13 +14,23 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+ const FIRST_PERSON: u32 = 2;
+ 
+ static ON: AtomicBool = AtomicBool::new(false);
++/// Ours (`larp_loader::first_person`, View's fourth step) is in: this view stays off.
++static DISABLED: AtomicBool = AtomicBool::new(false);
+ /// The mode is ours, and what the title's was.
+ static HELD: AtomicBool = AtomicBool::new(false);
+ static SAVED: AtomicU32 = AtomicU32::new(0);
+ 
+-/// The option's value (`crate::settings`).
++/// The option's value (`crate::settings`); ignored once [`disable`] has been called.
+ pub fn set(on: bool) {
+-    ON.store(on, Ordering::Release);
++    ON.store(on && !DISABLED.load(Ordering::Acquire), Ordering::Release);
++}
++
++/// This view is made inert, whatever the option, F6 or the menu say: another first-person
++/// mod (View's fourth step, `LARP_FIRST_PERSON`) holds the title's view, and the two must
++/// not both write its view mode. Call before the title runs.
++pub fn disable() {
++    DISABLED.store(true, Ordering::Release);
++    ON.store(false, Ordering::Release);
+ }
+ 
+ pub fn on() -> bool {
+@@ -72,4 +82,18 @@ mod tests {
+         assert_eq!(select(), 1);
+         assert_eq!(select(), 1);
+     }
++
++    #[test]
++    fn once_disabled_the_option_does_nothing() {
++        // (One test for the process-wide switch: `DISABLED` stays set for what runs after it.)
++        let mut mode = 1u32;
++        set(true);
++        disable();
++        assert!(!on());
++        set(true);
++        assert!(!on());
++        // SAFETY: a u32 of the test's own.
++        unsafe { selecting(&mut mode) };
++        assert_eq!(mode, 1);
++    }
+ }
+diff --git a/crates/larp-loader/src/lib.rs b/crates/larp-loader/src/lib.rs
+index f0176e7..6a2e5e2 100644
+--- a/crates/larp-loader/src/lib.rs
++++ b/crates/larp-loader/src/lib.rs
+@@ -30,6 +30,8 @@ pub use console_insn::patches_start;
+ mod crash;
+ mod crash_dump;
+ mod detour;
++pub mod first_person;
++pub mod phone_focus;
+ mod hooks;
+ pub mod ps5_rumble;
+ pub mod vehicle_notch;

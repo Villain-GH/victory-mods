@@ -1,0 +1,1962 @@
+//! First-person driving camera dynamics by Stygia (fp-drivecam,
+//! github.com/reqlay/fp-drivecam), reimplemented here with Stygia's permission.
+use super::config::DriveCamConfig;
+use super::game::VehicleClass;
+
+const GRAVITY: f32 = 9.81;
+const MIN_DT: f32 = 0.001;
+const MAX_DT: f32 = 0.10;
+const RESET_GAP_SECS: f32 = 0.35;
+const TELEPORT_DIST_M: f64 = 12.0;
+const HIST_LEN: usize = 32;
+const VEL_WINDOW_SECS: f64 = 0.11;
+const ACCEL_WINDOW_SECS: f64 = 0.11;
+const IMPACT_OMEGA: f32 = 14.0;
+const IMPACT_G_THRESH: f32 = 2.4;
+const IMPACT_DV_THRESH: f32 = 3.0;
+const IMPACT_G_SPAN: f32 = 3.0;
+const IMPACT_ENV_TAU: f32 = 0.22;
+const IMPACT_REAR_PITCH_SCALE: f32 = 0.65;
+const LANDING_G_THRESH: f32 = 1.1;
+const LANDING_DV_THRESH: f32 = 1.1;
+const LANDING_G_SPAN: f32 = 1.8;
+const IMPACT_LANDING_PITCH_SCALE: f32 = 0.65;
+const QUAD_BODY_SCALE: f32 = 1.6;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl Vec3 {
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+
+    pub fn dot(self, o: Self) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+
+    pub fn cross(self, o: Self) -> Self {
+        Self::new(
+            self.y * o.z - self.z * o.y,
+            self.z * o.x - self.x * o.z,
+            self.x * o.y - self.y * o.x,
+        )
+    }
+
+    pub fn scale(self, s: f32) -> Self {
+        Self::new(self.x * s, self.y * s, self.z * s)
+    }
+
+    pub fn add(self, o: Self) -> Self {
+        Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+
+    pub fn sub(self, o: Self) -> Self {
+        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+
+    pub fn len(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+
+    pub fn normalized(self) -> Option<Self> {
+        let l = self.len();
+        (l.is_finite() && l > 1e-5).then(|| self.scale(1.0 / l))
+    }
+
+    pub fn is_finite(self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.z.is_finite()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Pose {
+    pub right: Vec3,
+    pub fwd: Vec3,
+    pub up: Vec3,
+    pub pos: [f64; 3],
+    pub sector: [i16; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TraceSample {
+    pub dt_ms: f32,
+    pub wall_ms: f32,
+    pub step_dist: f32,
+    pub v_fwd: f32,
+    pub v_right: f32,
+    pub yaw_rate: f32,
+    pub a_fwd_g: f32,
+    pub a_right_g: f32,
+    pub a_up_g: f32,
+    pub bump_g: f32,
+    pub impact_kick: f32,
+    pub look_deg: f32,
+    pub blend: f32,
+    pub out_yaw_deg: f32,
+    pub out_pitch_deg: f32,
+    pub out_roll_deg: f32,
+    pub shift_x: f32,
+    pub shift_y: f32,
+    pub shift_z: f32,
+    pub note: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CameraOffset {
+    /// Positive right.
+    pub yaw_rad: f32,
+    /// Positive up.
+    pub pitch_rad: f32,
+    /// Positive right-ear down.
+    pub roll_rad: f32,
+    /// Local `[right, forward, up]` in metres.
+    pub shift_local: Vec3,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Spring1D {
+    val: f32,
+    vel: f32,
+}
+
+impl Spring1D {
+    fn reset(&mut self) {
+        self.val = 0.0;
+        self.vel = 0.0;
+    }
+
+    fn step(&mut self, target: f32, smooth_time: f32, dt: f32) -> f32 {
+        let omega = 2.0 / smooth_time.max(0.02);
+        let delta = self.val - target;
+        let temp = (self.vel + omega * delta) * dt;
+        let decay = (-omega * dt).exp();
+        self.vel = (self.vel - omega * temp) * decay;
+        self.val = target + (delta + temp) * decay;
+        if !self.val.is_finite() {
+            self.reset();
+        }
+        self.val
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ImpulseSpring1D {
+    val: f32,
+    vel: f32,
+}
+
+impl ImpulseSpring1D {
+    fn reset(&mut self) {
+        self.val = 0.0;
+        self.vel = 0.0;
+    }
+
+    fn damping_ratio(rebound: f32) -> f32 {
+        (1.0 - 0.65 * rebound.clamp(0.0, 1.0).sqrt()).clamp(0.35, 1.0)
+    }
+
+    fn kick(&mut self, peak_delta: f32, rebound: f32) {
+        if !peak_delta.is_finite() || peak_delta.abs() < 1e-6 {
+            return;
+        }
+        let zeta = Self::damping_ratio(rebound);
+        let gain = if zeta >= 0.999 {
+            std::f32::consts::E
+        } else {
+            let s = (1.0 - zeta * zeta).sqrt();
+            (zeta * zeta.acos() / s).exp()
+        };
+        self.vel += peak_delta * IMPACT_OMEGA * gain;
+    }
+
+    fn step(&mut self, rebound: f32, dt: f32) -> f32 {
+        let zeta = Self::damping_ratio(rebound);
+        let omega = IMPACT_OMEGA;
+        if zeta >= 0.999 {
+            let decay = (-omega * dt).exp();
+            let a = self.val;
+            let b = self.vel + omega * a;
+            self.val = (a + b * dt) * decay;
+            self.vel = (self.vel - omega * b * dt) * decay;
+        } else {
+            let s = (1.0 - zeta * zeta).sqrt();
+            let wd = omega * s;
+            let decay = (-zeta * omega * dt).exp();
+            let (sin_t, cos_t) = (wd * dt).sin_cos();
+            let a = self.val;
+            let b = (self.vel + zeta * omega * a) / wd;
+            self.val = decay * (a * cos_t + b * sin_t);
+            self.vel = decay * ((b * wd - a * zeta * omega) * cos_t - (a * wd + b * zeta * omega) * sin_t);
+        }
+        if !self.val.is_finite() || !self.vel.is_finite() || (self.val.abs() < 1e-5 && self.vel.abs() < 1e-4) {
+            self.reset();
+        }
+        self.val
+    }
+}
+
+fn impact_envelope_delta(env: &mut f32, desired: f32, dt: f32) -> f32 {
+    *env *= (-dt / IMPACT_ENV_TAU).exp();
+    if env.abs() < 1e-4 {
+        *env = 0.0;
+    }
+    if desired.abs() < 1e-4 {
+        return 0.0;
+    }
+    if desired * *env <= 0.0 {
+        *env = desired;
+        desired
+    } else if desired.abs() > env.abs() {
+        let delta = desired - *env;
+        *env = desired;
+        delta
+    } else {
+        0.0
+    }
+}
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if edge1 <= edge0 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HistSample {
+    t: f64,
+    pos: [f64; 3],
+    vel: Vec3,
+}
+
+pub struct DriveCamState {
+    veh_ptr: u64,
+    sim_time: f64,
+    prev_pose: Option<Pose>,
+    hist: [HistSample; HIST_LEN],
+    hist_head: usize,
+    hist_count: usize,
+    vel_init: bool,
+    vel_filt: Vec3,
+    accel_filt: Vec3,
+    up_accel_lp: f32,
+    yaw_rate_filt: f32,
+    pitch_rate_filt: f32,
+    roll_rate_filt: f32,
+    impact_env_fwd: f32,
+    impact_env_lat: f32,
+    impact_env_up: f32,
+    impact_pitch: ImpulseSpring1D,
+    impact_roll: ImpulseSpring1D,
+    impact_shift_x: ImpulseSpring1D,
+    impact_shift_y: ImpulseSpring1D,
+    impact_shift_z: ImpulseSpring1D,
+    yaw: Spring1D,
+    pitch: Spring1D,
+    bike_horizon: Spring1D,
+    bike_roll: Spring1D,
+    lean_sx: Spring1D,
+    lean_sz: Spring1D,
+    bike_peek_sy: Spring1D,
+    lean_roll: Spring1D,
+    bike_peek_side: f32,
+    roll: Spring1D,
+    shift_x: Spring1D,
+    shift_y: Spring1D,
+    shift_z: Spring1D,
+    blend: Spring1D,
+    pub last_speed_mps: f32,
+    pub last_slip_deg: f32,
+    pub last_yaw_deg: f32,
+    last_offset: Option<CameraOffset>,
+    pub last_trace: TraceSample,
+}
+
+impl Default for DriveCamState {
+    fn default() -> Self {
+        Self {
+            veh_ptr: 0,
+            sim_time: 0.0,
+            prev_pose: None,
+            hist: [HistSample::default(); HIST_LEN],
+            hist_head: 0,
+            hist_count: 0,
+            vel_init: false,
+            vel_filt: Vec3::default(),
+            accel_filt: Vec3::default(),
+            up_accel_lp: 0.0,
+            yaw_rate_filt: 0.0,
+            pitch_rate_filt: 0.0,
+            roll_rate_filt: 0.0,
+            impact_env_fwd: 0.0,
+            impact_env_lat: 0.0,
+            impact_env_up: 0.0,
+            impact_pitch: ImpulseSpring1D::default(),
+            impact_roll: ImpulseSpring1D::default(),
+            impact_shift_x: ImpulseSpring1D::default(),
+            impact_shift_y: ImpulseSpring1D::default(),
+            impact_shift_z: ImpulseSpring1D::default(),
+            yaw: Spring1D::default(),
+            pitch: Spring1D::default(),
+            bike_horizon: Spring1D::default(),
+            bike_roll: Spring1D::default(),
+            lean_sx: Spring1D::default(),
+            lean_sz: Spring1D::default(),
+            bike_peek_sy: Spring1D::default(),
+            lean_roll: Spring1D::default(),
+            bike_peek_side: -1.0,
+            roll: Spring1D::default(),
+            shift_x: Spring1D::default(),
+            shift_y: Spring1D::default(),
+            shift_z: Spring1D::default(),
+            blend: Spring1D::default(),
+            last_speed_mps: 0.0,
+            last_slip_deg: 0.0,
+            last_yaw_deg: 0.0,
+            last_offset: None,
+            last_trace: TraceSample::default(),
+        }
+    }
+}
+
+impl DriveCamState {
+    pub fn reset(&mut self) {
+        self.veh_ptr = 0;
+        self.sim_time = 0.0;
+        self.prev_pose = None;
+        self.hist_head = 0;
+        self.hist_count = 0;
+        self.vel_init = false;
+        self.vel_filt = Vec3::default();
+        self.accel_filt = Vec3::default();
+        self.up_accel_lp = 0.0;
+        self.yaw_rate_filt = 0.0;
+        self.pitch_rate_filt = 0.0;
+        self.roll_rate_filt = 0.0;
+        self.impact_env_fwd = 0.0;
+        self.impact_env_lat = 0.0;
+        self.impact_env_up = 0.0;
+        self.impact_pitch.reset();
+        self.impact_roll.reset();
+        self.impact_shift_x.reset();
+        self.impact_shift_y.reset();
+        self.impact_shift_z.reset();
+        self.yaw.reset();
+        self.pitch.reset();
+        self.bike_horizon.reset();
+        self.bike_roll.reset();
+        self.lean_sx.reset();
+        self.lean_sz.reset();
+        self.bike_peek_sy.reset();
+        self.lean_roll.reset();
+        self.bike_peek_side = -1.0;
+        self.roll.reset();
+        self.shift_x.reset();
+        self.shift_y.reset();
+        self.shift_z.reset();
+        self.blend.reset();
+        self.last_speed_mps = 0.0;
+        self.last_slip_deg = 0.0;
+        self.last_yaw_deg = 0.0;
+        self.last_offset = None;
+    }
+
+    fn push_hist(&mut self, t: f64, pos: [f64; 3], vel: Vec3) {
+        self.hist[self.hist_head] = HistSample { t, pos, vel };
+        self.hist_head = (self.hist_head + 1) % HIST_LEN;
+        if self.hist_count < HIST_LEN {
+            self.hist_count += 1;
+        }
+    }
+
+    fn sample_back(&self, now_t: f64, window_secs: f64) -> Option<HistSample> {
+        if self.hist_count == 0 {
+            return None;
+        }
+        let mut best = None;
+        for age in 1..=self.hist_count {
+            let idx = (self.hist_head + HIST_LEN - age) % HIST_LEN;
+            let s = self.hist[idx];
+            best = Some(s);
+            if now_t - s.t >= window_secs {
+                return Some(s);
+            }
+        }
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(
+        &mut self,
+        veh_ptr: u64,
+        veh: Pose,
+        cam_right: Vec3,
+        cam_fwd: Vec3,
+        class: VehicleClass,
+        aiming: bool,
+        active: bool,
+        dt_game: f32,
+        dt_wall: f32,
+        cfg: &DriveCamConfig,
+    ) -> Option<CameraOffset> {
+        if !cfg.enabled || !dt_wall.is_finite() || dt_wall > RESET_GAP_SECS || !dt_game.is_finite() {
+            self.reset();
+            self.last_trace = TraceSample {
+                dt_ms: dt_game * 1000.0,
+                wall_ms: dt_wall * 1000.0,
+                note: "reset_gap",
+                ..Default::default()
+            };
+            return None;
+        }
+        if dt_game < MIN_DT {
+            self.last_trace.dt_ms = dt_game * 1000.0;
+            self.last_trace.wall_ms = dt_wall * 1000.0;
+            self.last_trace.note = "dup_tick";
+            return self.current_offset();
+        }
+        let dt = dt_game.min(MAX_DT);
+        let blend_dt = dt_wall.clamp(MIN_DT, MAX_DT);
+
+        if self.veh_ptr != veh_ptr {
+            self.reset();
+            self.veh_ptr = veh_ptr;
+            self.prev_pose = Some(veh);
+            self.push_hist(0.0, veh.pos, Vec3::default());
+            self.last_trace = TraceSample {
+                dt_ms: dt_game * 1000.0,
+                wall_ms: dt_wall * 1000.0,
+                note: "new_veh",
+                ..Default::default()
+            };
+            return None;
+        }
+        let Some(prev) = self.prev_pose else {
+            self.prev_pose = Some(veh);
+            self.push_hist(self.sim_time, veh.pos, Vec3::default());
+            self.last_trace = TraceSample {
+                dt_ms: dt_game * 1000.0,
+                wall_ms: dt_wall * 1000.0,
+                note: "init",
+                ..Default::default()
+            };
+            return None;
+        };
+
+        let dx = veh.pos[0] - prev.pos[0];
+        let dy = veh.pos[1] - prev.pos[1];
+        let dz = veh.pos[2] - prev.pos[2];
+        let step_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !step_dist.is_finite() || step_dist > TELEPORT_DIST_M {
+            self.reset();
+            self.veh_ptr = veh_ptr;
+            self.prev_pose = Some(veh);
+            self.push_hist(0.0, veh.pos, Vec3::default());
+            self.last_trace = TraceSample {
+                dt_ms: dt_game * 1000.0,
+                wall_ms: dt_wall * 1000.0,
+                step_dist: step_dist as f32,
+                note: "teleport",
+                ..Default::default()
+            };
+            return None;
+        }
+
+        self.sim_time += dt as f64;
+        let now_t = self.sim_time;
+
+        let vel_world = if let Some(past) = self.sample_back(now_t, VEL_WINDOW_SECS) {
+            let span = (now_t - past.t).max(dt as f64);
+            Vec3::new(
+                ((veh.pos[0] - past.pos[0]) / span) as f32,
+                ((veh.pos[1] - past.pos[1]) / span) as f32,
+                ((veh.pos[2] - past.pos[2]) / span) as f32,
+            )
+        } else {
+            Vec3::new((dx / dt as f64) as f32, (dy / dt as f64) as f32, (dz / dt as f64) as f32)
+        };
+        let vel_alpha = 1.0 - (-dt / 0.045).exp();
+        if !self.vel_init {
+            self.vel_filt = vel_world;
+            self.vel_init = true;
+            for age in 1..=self.hist_count {
+                let idx = (self.hist_head + HIST_LEN - age) % HIST_LEN;
+                self.hist[idx].vel = vel_world;
+            }
+        } else {
+            self.vel_filt = self.vel_filt.add(vel_world.sub(self.vel_filt).scale(vel_alpha));
+        }
+
+        let (win_accel, win_dv_fwd, win_dv_right, win_dv_up, win_span) =
+            if let Some(past) = self.sample_back(now_t, ACCEL_WINDOW_SECS) {
+                let span = (now_t - past.t) as f32;
+                if span >= 0.06 {
+                    let dv = self.vel_filt.sub(past.vel);
+                    (dv.scale(1.0 / span), dv.dot(veh.fwd), dv.dot(veh.right), dv.dot(veh.up), span)
+                } else {
+                    (Vec3::default(), 0.0, 0.0, 0.0, 0.0)
+                }
+            } else {
+                (Vec3::default(), 0.0, 0.0, 0.0, 0.0)
+            };
+        self.push_hist(now_t, veh.pos, self.vel_filt);
+
+        let acc_alpha = 1.0 - (-dt / 0.065).exp();
+        self.accel_filt = self.accel_filt.add(win_accel.sub(self.accel_filt).scale(acc_alpha));
+
+        let prev_pitch_rate = self.pitch_rate_filt;
+        let dfwd = veh.fwd.sub(prev.fwd);
+        let dright = veh.right.sub(prev.right);
+        let yaw_rate_raw = (dfwd.dot(prev.right) / dt).clamp(-4.0, 4.0);
+        let pitch_rate_raw = (dfwd.dot(prev.up) / dt).clamp(-4.0, 4.0);
+        let roll_rate_raw = (-dright.dot(prev.up) / dt).clamp(-4.0, 4.0);
+        let yr_alpha = 1.0 - (-dt / 0.075).exp();
+        self.yaw_rate_filt += (yaw_rate_raw - self.yaw_rate_filt) * yr_alpha;
+        self.pitch_rate_filt += (pitch_rate_raw - self.pitch_rate_filt) * yr_alpha;
+        self.roll_rate_filt += (roll_rate_raw - self.roll_rate_filt) * yr_alpha;
+
+        self.prev_pose = Some(veh);
+
+        let v_right = self.vel_filt.dot(veh.right);
+        let v_fwd = self.vel_filt.dot(veh.fwd);
+        let planar_speed = (v_right * v_right + v_fwd * v_fwd).sqrt();
+
+        let a_right_g = (self.accel_filt.dot(veh.right) / GRAVITY).clamp(-2.5, 2.5);
+        let a_fwd_g = (self.accel_filt.dot(veh.fwd) / GRAVITY).clamp(-3.0, 2.5);
+        let a_up_g = (self.accel_filt.dot(veh.up) / GRAVITY).clamp(-2.5, 2.5);
+
+        let lp_alpha = 1.0 - (-dt / 0.25).exp();
+        self.up_accel_lp += (a_up_g - self.up_accel_lp) * lp_alpha;
+        let bump_g = a_up_g - self.up_accel_lp;
+
+        let is_two_wheeler = class.is_two_wheeler();
+        let is_open_bars = class.is_open_bars();
+        let is_watercraft = class.is_watercraft();
+        let is_aircraft = class.is_aircraft();
+
+        let centripetal = v_fwd * self.yaw_rate_filt;
+        let win_fwd_g = win_accel.dot(veh.fwd) / GRAVITY;
+        let win_right_g = (win_accel.dot(veh.right) - centripetal) / GRAVITY;
+        let impact_dv_right = win_dv_right - centripetal * win_span;
+        let (desired_fwd_str, desired_lat_str) = if class == VehicleClass::Plane && planar_speed >= 25.0 {
+            // High-speed aerodynamic rolls/turns trip 2D lateral impact gates; planes in flight only take frontal crash kicks
+            if win_fwd_g < -IMPACT_G_THRESH && win_dv_fwd < -IMPACT_DV_THRESH {
+                let strength = ((-win_fwd_g - IMPACT_G_THRESH) / IMPACT_G_SPAN).clamp(0.0, 1.0);
+                (-strength, 0.0)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            let win_planar_g = win_fwd_g.hypot(win_right_g);
+            let win_planar_dv = win_dv_fwd.hypot(impact_dv_right);
+            if win_planar_g > IMPACT_G_THRESH && win_planar_dv > IMPACT_DV_THRESH {
+                let strength = ((win_planar_g - IMPACT_G_THRESH) / IMPACT_G_SPAN).clamp(0.0, 1.0);
+                let fwd_comp = (win_fwd_g / win_planar_g) * strength;
+                let lat_comp = (win_right_g / win_planar_g) * strength;
+                (fwd_comp, lat_comp)
+            } else {
+                (0.0, 0.0)
+            }
+        };
+        let d_fwd = impact_envelope_delta(&mut self.impact_env_fwd, desired_fwd_str, dt);
+        if d_fwd < 0.0 {
+            let mag = -d_fwd;
+            self.impact_pitch.kick(-mag * cfg.impact_pitch_deg, cfg.impact_rebound);
+            self.impact_shift_y.kick(mag * cfg.impact_front_shift_m, cfg.impact_rebound);
+        } else if d_fwd > 0.0 {
+            self.impact_pitch.kick(d_fwd * cfg.impact_pitch_deg * IMPACT_REAR_PITCH_SCALE, cfg.impact_rebound);
+            self.impact_shift_y.kick(-d_fwd * cfg.impact_rear_shift_m, cfg.impact_rebound);
+        }
+        let d_lat = impact_envelope_delta(&mut self.impact_env_lat, desired_lat_str, dt);
+        if d_lat.abs() > 0.0 {
+            self.impact_shift_x.kick(-d_lat * cfg.impact_side_shift_m, cfg.impact_rebound);
+            self.impact_roll.kick(-d_lat * cfg.impact_side_roll_deg, cfg.impact_rebound);
+        }
+        let upright = smoothstep(0.0, 0.30, veh.up.z);
+        let vert_centripetal = v_fwd * prev_pitch_rate;
+        let win_up_g = (win_accel.dot(veh.up) - vert_centripetal) / GRAVITY;
+        let win_dv_up_c = win_dv_up - vert_centripetal * win_span;
+        let (land_g_thresh, land_dv_thresh, allow_landing) = match class {
+            VehicleClass::Plane => (2.0, 2.0, planar_speed < 55.0 && prev_pitch_rate <= 0.15),
+            VehicleClass::Helicopter => (1.8, 1.8, true),
+            _ => (LANDING_G_THRESH, LANDING_DV_THRESH, true),
+        };
+        let desired_up_str = if allow_landing
+            && upright > 0.0
+            && win_up_g > land_g_thresh
+            && win_dv_up_c > land_dv_thresh
+        {
+            ((win_up_g - land_g_thresh) / LANDING_G_SPAN).clamp(0.0, 1.0) * upright
+        } else {
+            0.0
+        };
+        let d_up = impact_envelope_delta(&mut self.impact_env_up, desired_up_str, dt);
+        if d_up > 0.0 {
+            self.impact_shift_z.kick(-d_up * cfg.impact_vertical_shift_m, cfg.impact_rebound);
+            self.impact_pitch.kick(
+                -d_up * cfg.impact_pitch_deg * IMPACT_LANDING_PITCH_SCALE,
+                cfg.impact_rebound,
+            );
+        }
+        let imp_pitch_deg = self.impact_pitch.step(cfg.impact_rebound, dt);
+        let imp_roll_deg = self.impact_roll.step(cfg.impact_rebound, dt);
+        let imp_sx = self.impact_shift_x.step(cfg.impact_rebound, dt);
+        let imp_sy = self.impact_shift_y.step(cfg.impact_rebound, dt);
+        let imp_sz = self.impact_shift_z.step(cfg.impact_rebound, dt);
+
+        let speed_weight = smoothstep(cfg.min_speed_mps, cfg.full_speed_mps, v_fwd);
+        let slip_rad = if v_fwd > 1.0 {
+            v_right.atan2(v_fwd).clamp(-1.05, 1.05)
+        } else {
+            0.0
+        };
+        let slip_deg = slip_rad.to_degrees();
+
+        let raw_steer_yaw = self.yaw_rate_filt * cfg.steer_look_deg_per_rads * speed_weight;
+        let target_yaw_deg = if is_watercraft {
+            // Boats skid stern-out in normal turns; look into the turn rather than back toward stern slip
+            raw_steer_yaw.clamp(-cfg.max_yaw_deg, cfg.max_yaw_deg)
+        } else if class == VehicleClass::Plane {
+            let bank_upright = smoothstep(-0.30, 0.05, veh.up.z);
+            let bank_yaw = (-veh.right.z) * 8.0 * bank_upright * speed_weight;
+            let rudder_yaw = self.yaw_rate_filt * 10.0 * speed_weight;
+            ((bank_yaw + rudder_yaw) * cfg.aircraft_look_strength).clamp(-cfg.max_yaw_deg, cfg.max_yaw_deg)
+        } else if class == VehicleClass::Helicopter {
+            let heli_speed = smoothstep(2.0, 10.0, planar_speed);
+            let heli_bank_speed = smoothstep(4.0, 14.0, planar_speed);
+            let turn_yaw = self.yaw_rate_filt * cfg.steer_look_deg_per_rads * heli_speed;
+            let bank_yaw = (-veh.right.z) * 5.0 * upright * heli_bank_speed;
+            ((turn_yaw + bank_yaw) * cfg.aircraft_look_strength).clamp(-cfg.max_yaw_deg, cfg.max_yaw_deg)
+        } else {
+            let drift_yaw_deg = slip_deg * cfg.drift_look_strength * speed_weight;
+            let drift_override = smoothstep(3.0, 10.0, slip_deg.abs());
+            let steer_yaw_deg = if raw_steer_yaw * drift_yaw_deg < 0.0 {
+                raw_steer_yaw * (1.0 - drift_override)
+            } else {
+                raw_steer_yaw * (1.0 - 0.5 * drift_override)
+            };
+            (drift_yaw_deg + steer_yaw_deg).clamp(-cfg.max_yaw_deg, cfg.max_yaw_deg)
+        };
+
+        let body_scale = if class == VehicleClass::Quad { QUAD_BODY_SCALE } else { 1.0 };
+        let eff_fwd_g = if is_aircraft { (a_fwd_g + veh.fwd.z).clamp(-2.5, 2.5) } else { a_fwd_g };
+        let eff_right_g = if is_aircraft { (a_right_g + veh.right.z).clamp(-2.0, 2.0) } else { a_right_g };
+        let veh_pitch_deg = veh.fwd.z.clamp(-0.98, 0.98).asin().to_degrees();
+        let terrain_pitch_deg = if is_two_wheeler || is_watercraft || is_aircraft {
+            0.0
+        } else {
+            veh_pitch_deg * cfg.terrain_pitch_scale
+        };
+        let g_pitch_deg = eff_fwd_g * cfg.brake_accel_pitch_deg_per_g * body_scale;
+        let max_pitch = cfg.max_pitch_deg * body_scale;
+        let target_pitch_deg = (g_pitch_deg + terrain_pitch_deg).clamp(-max_pitch, max_pitch);
+
+        let (
+            target_bike_horizon,
+            target_bike_roll,
+            target_lean_roll,
+            target_lean_sx,
+            target_peek_sy,
+            target_lean_sz,
+        ) = if is_open_bars {
+            if is_two_wheeler {
+                let excess = (veh_pitch_deg.abs() - cfg.bike_horizon_deadzone_deg).max(0.0)
+                    * veh_pitch_deg.signum();
+                let level = if veh_pitch_deg >= 0.0 { cfg.bike_wheelie_level } else { cfg.bike_stoppie_level };
+                let horizon = (-excess * level * upright)
+                    .clamp(-cfg.bike_horizon_max_deg, cfg.bike_horizon_max_deg);
+
+                let veh_lean_deg = (-veh.right.z).clamp(-0.98, 0.98).asin().to_degrees();
+                let cam_roll_deg = (-cam_right.z).clamp(-0.98, 0.98).asin().to_degrees();
+                let bike_roll = (-cam_roll_deg * cfg.bike_roll_level * upright)
+                    .clamp(-cfg.bike_roll_max_deg, cfg.bike_roll_max_deg);
+
+                let lean_scale = if class == VehicleClass::Bicycle { 0.5 } else { 1.0 };
+                let lean_speed = smoothstep(0.5, 3.0, planar_speed);
+                let lean_frac = (veh_lean_deg / 40.0).clamp(-1.0, 1.0) * upright * lean_scale * lean_speed;
+                let lean_sx = lean_frac * cfg.bike_lean_shift_m;
+                let lean_sz = -lean_frac.abs() * cfg.bike_lean_drop_m;
+
+                let (peek_sx, peek_sy, peek_roll) = if class == VehicleClass::Motorbike {
+                    if veh_pitch_deg < 14.0 {
+                        if veh_lean_deg > 8.0 {
+                            self.bike_peek_side = 1.0;
+                        } else if veh_lean_deg < -8.0 {
+                            self.bike_peek_side = -1.0;
+                        } else if veh_pitch_deg < 6.0 && veh_lean_deg.abs() < 4.0 {
+                            self.bike_peek_side = -1.0;
+                        }
+                    }
+                    let peek_mag = smoothstep(14.0, 32.0, veh_pitch_deg) * upright;
+                    (
+                        self.bike_peek_side * peek_mag * cfg.bike_wheelie_peek_m,
+                        peek_mag * 0.025,
+                        self.bike_peek_side * peek_mag * cfg.bike_wheelie_peek_roll_deg,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+
+                (horizon, bike_roll, peek_roll, lean_sx + peek_sx, peek_sy, lean_sz)
+            } else {
+                let quad_lat_g = 0.65 * (v_fwd.max(0.0) * self.yaw_rate_filt / GRAVITY) + 0.35 * a_right_g;
+                let quad_lean = (quad_lat_g / 1.1).clamp(-1.2, 1.2) * upright;
+                let quad_roll = quad_lean * cfg.quad_lean_roll_deg;
+                let lean_sx = quad_lean * cfg.quad_lean_shift_m;
+                let lean_sz = -quad_lean.abs() * cfg.quad_lean_drop_m;
+                (0.0, 0.0, quad_roll, lean_sx, 0.0, lean_sz)
+            }
+        } else if is_watercraft {
+            let excess = (veh_pitch_deg.abs() - 2.0).max(0.0) * veh_pitch_deg.signum();
+            let horizon = (-excess * cfg.boat_pitch_level * upright).clamp(-14.0, 14.0);
+
+            let veh_lean_deg = (-veh.right.z).clamp(-0.98, 0.98).asin().to_degrees();
+            let cam_roll_deg = (-cam_right.z).clamp(-0.98, 0.98).asin().to_degrees();
+            let boat_roll = (-cam_roll_deg * cfg.boat_roll_level * upright).clamp(-16.0, 16.0);
+
+            let lean_speed = smoothstep(2.0, 8.0, planar_speed);
+            let lean_sx = (veh_lean_deg / 25.0).clamp(-1.0, 1.0) * upright * lean_speed * cfg.boat_lean_shift_m;
+            (horizon, boat_roll, 0.0, lean_sx, 0.0, 0.0)
+        } else if is_aircraft {
+            let roll_inertia = (-self.roll_rate_filt.to_degrees() * 0.075 * cfg.aircraft_roll_inertia)
+                .clamp(-5.0, 5.0);
+            if class == VehicleClass::Plane {
+                let pull_pitch = (self.pitch_rate_filt.to_degrees() * 0.30 * cfg.aircraft_look_strength)
+                    .clamp(-8.0, 8.0);
+                (pull_pitch, roll_inertia, 0.0, 0.0, 0.0, 0.0)
+            } else {
+                let heli_pitch = (-veh_pitch_deg * cfg.heli_horizon_level * upright).clamp(-6.0, 6.0);
+                let cam_roll_deg = (-cam_right.z).clamp(-0.98, 0.98).asin().to_degrees();
+                let heli_roll = (-cam_roll_deg * cfg.heli_horizon_level * upright).clamp(-8.0, 8.0);
+                let total_roll = (heli_roll + roll_inertia).clamp(-10.0, 10.0);
+                (heli_pitch, total_roll, 0.0, 0.0, 0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        };
+
+        let custom_lateral = is_open_bars || is_watercraft;
+        let target_roll_deg = if custom_lateral || is_aircraft {
+            0.0
+        } else {
+            (-a_right_g * cfg.lateral_roll_deg_per_g).clamp(-cfg.max_roll_deg, cfg.max_roll_deg)
+        };
+
+        let clamp_p = cfg.max_pos_offset_m * body_scale;
+        let bump_scale = if is_watercraft { cfg.boat_bump_scale } else { body_scale };
+        let clamp_z = if is_aircraft {
+            cfg.max_pos_offset_m * 1.125
+        } else {
+            cfg.max_pos_offset_m * bump_scale
+        };
+        let target_sx = if custom_lateral {
+            0.0
+        } else if is_aircraft {
+            let air_lat_clamp = cfg.max_pos_offset_m * 0.75;
+            (-eff_right_g * cfg.lateral_shift_m_per_g).clamp(-air_lat_clamp, air_lat_clamp)
+        } else {
+            (-a_right_g * cfg.lateral_shift_m_per_g).clamp(-clamp_p, clamp_p)
+        };
+        let target_sy = (-eff_fwd_g * cfg.brake_accel_shift_m_per_g * body_scale).clamp(-clamp_p, clamp_p);
+        let target_sz = if is_aircraft {
+            let proper_up_delta_g = (a_up_g + veh.up.z - 1.0).clamp(-3.0, 3.0);
+            (-proper_up_delta_g * cfg.aircraft_g_sink_m_per_g).clamp(-clamp_z, clamp_z)
+        } else {
+            (-bump_g * cfg.bump_shift_m_per_g * bump_scale).clamp(-clamp_z, clamp_z)
+        };
+
+        let look_angle_deg = if class.uses_horizontal_freelook() {
+            let ch = (cam_fwd.x * cam_fwd.x + cam_fwd.y * cam_fwd.y).sqrt();
+            let vh = (veh.fwd.x * veh.fwd.x + veh.fwd.y * veh.fwd.y).sqrt();
+            if ch > 0.15 && vh > 0.15 {
+                let dot = ((cam_fwd.x * veh.fwd.x + cam_fwd.y * veh.fwd.y) / (ch * vh)).clamp(-1.0, 1.0);
+                dot.acos().to_degrees()
+            } else {
+                cam_fwd.dot(veh.fwd).clamp(-1.0, 1.0).acos().to_degrees()
+            }
+        } else {
+            cam_fwd.dot(veh.fwd).clamp(-1.0, 1.0).acos().to_degrees()
+        };
+        let freelook_keep = 1.0 - smoothstep(cfg.freelook_fade_start_deg, cfg.freelook_fade_end_deg, look_angle_deg);
+        let target_blend = if !active || aiming { 0.0 } else { freelook_keep };
+
+        let blend = self.blend.step(target_blend, 0.09, blend_dt).clamp(0.0, 1.0);
+        let attacking_yaw = target_yaw_deg.abs() > self.yaw.val.abs()
+            && (target_yaw_deg * self.yaw.val >= 0.0 || self.yaw.val.abs() < 1.0);
+        let yaw_smooth = if attacking_yaw { cfg.yaw_attack_secs } else { cfg.yaw_release_secs };
+        let yaw_deg = self.yaw.step(target_yaw_deg, yaw_smooth, dt);
+        let pitch_deg = self.pitch.step(target_pitch_deg, cfg.gforce_smooth_secs, dt);
+        let horizon_smooth = if is_watercraft || is_aircraft { 0.10 } else { 0.06 };
+        let roll_level_smooth = if is_watercraft { 0.10 } else if is_aircraft { 0.08 } else { 0.07 };
+        let bike_horizon_deg = self.bike_horizon.step(target_bike_horizon, horizon_smooth, dt);
+        let lean_smooth = if class == VehicleClass::Quad { 0.11 } else { 0.16 };
+        let bike_roll_deg = self.bike_roll.step(target_bike_roll, roll_level_smooth, dt);
+        let lean_roll_deg = self.lean_roll.step(target_lean_roll, lean_smooth, dt);
+        let lean_sx = self.lean_sx.step(target_lean_sx, lean_smooth, dt);
+        let peek_sy = self.bike_peek_sy.step(target_peek_sy, 0.14, dt);
+        let lean_sz = self.lean_sz.step(target_lean_sz, lean_smooth, dt);
+        let total_pitch_deg = (pitch_deg + imp_pitch_deg)
+            .clamp(-(max_pitch + cfg.impact_pitch_deg), max_pitch + cfg.impact_pitch_deg)
+            + bike_horizon_deg;
+        let roll_deg = (self.roll.step(target_roll_deg, cfg.gforce_smooth_secs, dt) + imp_roll_deg)
+            .clamp(-(cfg.max_roll_deg + cfg.impact_side_roll_deg), cfg.max_roll_deg + cfg.impact_side_roll_deg)
+            + bike_roll_deg
+            + lean_roll_deg;
+        let sx = (self.shift_x.step(target_sx, cfg.gforce_smooth_secs, dt) + imp_sx)
+            .clamp(-(clamp_p + cfg.impact_side_shift_m), clamp_p + cfg.impact_side_shift_m)
+            + lean_sx;
+        let sy = (self.shift_y.step(target_sy, cfg.gforce_smooth_secs, dt) + imp_sy)
+            .clamp(-(clamp_p + cfg.impact_rear_shift_m), clamp_p + cfg.impact_front_shift_m)
+            + peek_sy;
+        let sz = (self.shift_z.step(target_sz, cfg.gforce_smooth_secs, dt) + imp_sz)
+            .clamp(-(clamp_z + cfg.impact_vertical_shift_m), clamp_z + cfg.impact_vertical_shift_m)
+            + lean_sz;
+
+        self.last_speed_mps = planar_speed;
+        self.last_slip_deg = slip_rad.to_degrees();
+        self.last_yaw_deg = yaw_deg * blend;
+        let impact_kick_mag = imp_pitch_deg.abs().max(imp_roll_deg.abs());
+        self.last_trace = TraceSample {
+            dt_ms: dt_game * 1000.0,
+            wall_ms: dt_wall * 1000.0,
+            step_dist: step_dist as f32,
+            v_fwd,
+            v_right,
+            yaw_rate: self.yaw_rate_filt,
+            a_fwd_g,
+            a_right_g,
+            a_up_g,
+            bump_g,
+            impact_kick: impact_kick_mag,
+            look_deg: look_angle_deg,
+            blend,
+            out_yaw_deg: yaw_deg * blend,
+            out_pitch_deg: total_pitch_deg * blend,
+            out_roll_deg: roll_deg * blend,
+            shift_x: sx * blend,
+            shift_y: sy * blend,
+            shift_z: sz * blend,
+            note: "ok",
+        };
+
+        let out = CameraOffset {
+            yaw_rad: (yaw_deg * blend).to_radians(),
+            pitch_rad: (total_pitch_deg * blend).to_radians(),
+            roll_rad: (roll_deg * blend).to_radians(),
+            shift_local: Vec3::new(sx * blend, sy * blend, sz * blend),
+        };
+        if out.yaw_rad.abs() < 1e-5
+            && out.pitch_rad.abs() < 1e-5
+            && out.roll_rad.abs() < 1e-5
+            && out.shift_local.len() < 1e-5
+        {
+            self.last_offset = None;
+            return None;
+        }
+        self.last_offset = Some(out);
+        Some(out)
+    }
+
+    fn current_offset(&self) -> Option<CameraOffset> {
+        self.last_offset
+    }
+}
+
+pub fn apply_offset(
+    right: Vec3,
+    fwd: Vec3,
+    up: Vec3,
+    pos: Vec3,
+    off: CameraOffset,
+) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
+    let (sy, cy) = off.yaw_rad.sin_cos();
+    let r1 = right.scale(cy).sub(fwd.scale(sy));
+    let f1 = fwd.scale(cy).add(right.scale(sy));
+
+    let (sp, cp) = off.pitch_rad.sin_cos();
+    let f2 = f1.scale(cp).add(up.scale(sp));
+    let u2 = up.scale(cp).sub(f1.scale(sp));
+
+    let (sr, cr) = off.roll_rad.sin_cos();
+    let u3 = u2.scale(cr).add(r1.scale(sr));
+
+    let f_out = f2.normalized()?;
+    let r_out = f_out.cross(u3).normalized()?;
+    let u_out = r_out.cross(f_out).normalized()?;
+
+    let p_out = pos
+        .add(right.scale(off.shift_local.x))
+        .add(fwd.scale(off.shift_local.y))
+        .add(up.scale(off.shift_local.z));
+    if !p_out.is_finite() {
+        return None;
+    }
+    Some((r_out, f_out, u_out, p_out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity_pose(x: f64, y: f64, z: f64) -> Pose {
+        Pose {
+            right: Vec3::new(1.0, 0.0, 0.0),
+            fwd: Vec3::new(0.0, 1.0, 0.0),
+            up: Vec3::new(0.0, 0.0, 1.0),
+            pos: [x, y, z],
+            sector: [0, 0],
+        }
+    }
+
+    #[test]
+    fn drift_slide_yaws_camera_toward_travel_direction_and_stays_clamped() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x1234_0000;
+        let dt = 0.025;
+        let mut x = 0.0;
+        let mut y = 0.0;
+        let vx = 10.0;
+        let vy = 17.32;
+        let mut last = None;
+        for _ in 0..40 {
+            let p = identity_pose(x, y, 0.0);
+            last = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            x += vx * dt as f64;
+            y += vy * dt as f64;
+        }
+        let off = last.expect("non-zero drift offset");
+        let yaw_deg = off.yaw_rad.to_degrees();
+        assert!(yaw_deg > 12.0 && yaw_deg <= cfg.max_yaw_deg + 0.01, "yaw_deg={yaw_deg}");
+    }
+
+    #[test]
+    fn braking_pitches_down_and_shifts_forward() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x1234_0000;
+        let dt = 0.025;
+        let mut y = 0.0;
+        let mut vy = 25.0;
+        for _ in 0..20 {
+            let p = identity_pose(0.0, y, 0.0);
+            st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            y += vy * dt as f64;
+        }
+        let mut last = None;
+        for _ in 0..20 {
+            vy = (vy - 12.0 * dt as f64).max(5.0);
+            y += vy * dt as f64;
+            let p = identity_pose(0.0, y, 0.0);
+            last = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+        }
+        let off = last.expect("braking offset");
+        assert!(off.pitch_rad < -0.01, "expected nose-down pitch, got {}", off.pitch_rad);
+        assert!(off.shift_local.y > 0.005, "expected forward head shift, got {}", off.shift_local.y);
+    }
+
+    #[test]
+    fn freelook_and_aiming_fade_offsets_to_zero() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x1234_0000;
+        let dt = 0.025;
+        let mut x = 0.0;
+        let mut y = 0.0;
+        for _ in 0..30 {
+            let p = identity_pose(x, y, 0.0);
+            st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            x += 8.0 * dt as f64;
+            y += 15.0 * dt as f64;
+        }
+        let mut last = None;
+        for _ in 0..30 {
+            let p = identity_pose(x, y, 0.0);
+            last = st.step(veh_id, p, Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 0.0, 0.0), VehicleClass::Car, false, true, dt, dt, &cfg);
+            x += 8.0 * dt as f64;
+            y += 15.0 * dt as f64;
+        }
+        let yaw_deg = last.map_or(0.0, |o| o.yaw_rad.to_degrees().abs());
+        assert!(yaw_deg < 0.2, "expected freelook fade near zero, got {yaw_deg}");
+    }
+
+    #[test]
+    fn apply_offset_preserves_right_handed_orthonormal_basis() {
+        let r = Vec3::new(1.0, 0.0, 0.0);
+        let f = Vec3::new(0.0, 1.0, 0.0);
+        let u = Vec3::new(0.0, 0.0, 1.0);
+        let p = Vec3::new(10.0, 20.0, 3.0);
+        let off = CameraOffset {
+            yaw_rad: 20.0_f32.to_radians(),
+            pitch_rad: -5.0_f32.to_radians(),
+            roll_rad: 4.0_f32.to_radians(),
+            shift_local: Vec3::new(-0.02, 0.03, 0.01),
+        };
+        let (r2, f2, u2, p2) = apply_offset(r, f, u, p, off).unwrap();
+        assert!((r2.len() - 1.0).abs() < 1e-5);
+        assert!((f2.len() - 1.0).abs() < 1e-5);
+        assert!((u2.len() - 1.0).abs() < 1e-5);
+        assert!(r2.dot(f2).abs() < 1e-5);
+        assert!(f2.dot(u2).abs() < 1e-5);
+        assert!(r2.cross(f2).sub(u2).len() < 1e-5);
+        assert!(f2.x > 0.3, "positive yaw should turn forward toward +right");
+        assert!(f2.z < -0.05, "negative pitch should tilt forward downward");
+        assert!((p2.x - 9.98).abs() < 1e-5 && (p2.y - 20.03).abs() < 1e-5);
+    }
+
+    #[test]
+    fn straight_drive_with_physics_substep_jitter_triggers_no_false_impacts() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x1234_0000;
+        let dt = 0.055;
+        let mut y = 0.0;
+        let mut phys_acc = 0.0f64;
+        let speed = 25.0;
+        let mut max_pitch_jump = 0.0f32;
+        let mut prev_pitch = 0.0f32;
+        for i in 0..80 {
+            phys_acc += dt as f64;
+            let substeps = (phys_acc / (1.0 / 60.0)).floor();
+            phys_acc -= substeps * (1.0 / 60.0);
+            y += speed * substeps * (1.0 / 60.0);
+            let p = identity_pose(0.0, y, 0.0);
+            let off = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            let pitch = off.map_or(0.0, |o| o.pitch_rad.to_degrees());
+            if i == 15 {
+                prev_pitch = pitch;
+            } else if i > 15 {
+                assert_eq!(st.last_trace.impact_kick, 0.0, "false impact at frame {i}");
+                max_pitch_jump = max_pitch_jump.max((pitch - prev_pitch).abs());
+                prev_pitch = pitch;
+            }
+        }
+        assert!(max_pitch_jump < 0.35, "straight-road pitch jump too large: {max_pitch_jump}");
+    }
+
+    #[test]
+    fn hitch_and_slowmo_with_game_timestep_cause_no_false_pitch_spikes() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x1234_0000;
+        let speed = 22.0;
+        let mut y = 0.0;
+        let mut max_abs_pitch = 0.0f32;
+        for i in 0..60 {
+            let (dt_game, dt_wall) = if i == 20 {
+                (0.0667, 0.140)
+            } else if (30..42).contains(&i) {
+                (0.0055, 0.055)
+            } else {
+                (0.055, 0.055)
+            };
+            y += speed * dt_game as f64;
+            let p = identity_pose(0.0, y, 0.0);
+            let off = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, true, dt_game, dt_wall, &cfg);
+            if i > 10 {
+                assert_eq!(st.last_trace.impact_kick, 0.0, "false impact at frame {i}");
+                let pitch = off.map_or(0.0, |o| o.pitch_rad.to_degrees().abs());
+                max_abs_pitch = max_abs_pitch.max(pitch);
+            }
+        }
+        assert!(max_abs_pitch < 0.05, "unexpected pitch during hitch/slowmo: {max_abs_pitch}");
+    }
+
+    #[test]
+    fn drift_release_holds_slower_than_attack() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x1234_0000;
+        let dt = 0.05;
+        let mut x = 0.0;
+        let mut y = 0.0;
+        for _ in 0..30 {
+            let p = identity_pose(x, y, 0.0);
+            st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            x += 10.0 * dt as f64;
+            y += 17.32 * dt as f64;
+        }
+        let peak_yaw = st.last_yaw_deg;
+        assert!(peak_yaw > 18.0, "peak_yaw={peak_yaw}");
+        for _ in 0..6 {
+            y += 20.0 * dt as f64;
+            let p = identity_pose(x, y, 0.0);
+            st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+        }
+        assert!(
+            st.last_yaw_deg > peak_yaw * 0.40,
+            "drift yaw returned too fast: peak={peak_yaw}, after_300ms={}",
+            st.last_yaw_deg
+        );
+    }
+
+    #[test]
+    fn toggle_off_fades_offsets_smoothly_to_zero() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x1234_0000;
+        let dt = 0.04;
+        let mut x = 0.0;
+        let mut y = 0.0;
+        for _ in 0..25 {
+            let p = identity_pose(x, y, 0.0);
+            st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            x += 8.0 * dt as f64;
+            y += 16.0 * dt as f64;
+        }
+        assert!(st.last_yaw_deg.abs() > 10.0);
+        for _ in 0..25 {
+            x += 8.0 * dt as f64;
+            y += 16.0 * dt as f64;
+            let p = identity_pose(x, y, 0.0);
+            st.step(veh_id, p, p.right, p.fwd, VehicleClass::Car, false, false, dt, dt, &cfg);
+        }
+        assert!(st.last_yaw_deg.abs() < 0.1, "expected toggle-off fade near zero, got {}", st.last_yaw_deg);
+    }
+
+    #[test]
+    fn bike_wheelie_and_stoppie_counter_pitch_toward_horizon() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x5678_0000;
+        let dt = 0.025;
+        let pitched_pose = |y: f64, pitch_deg: f32| {
+            let (s, c) = pitch_deg.to_radians().sin_cos();
+            Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, c, s),
+                up: Vec3::new(0.0, -s, c),
+                pos: [0.0, y, 0.0],
+                sector: [0, 0],
+            }
+        };
+
+        let mut y = 0.0;
+        let mut last = None;
+        for _ in 0..30 {
+            y += 10.0 * dt as f64;
+            let p = pitched_pose(y, 5.0);
+            last = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let hill_pitch = last.map_or(0.0, |o| o.pitch_rad.to_degrees());
+        assert!(hill_pitch.abs() < 0.2, "expected ~0 pitch on 5 deg hill, got {hill_pitch}");
+
+        for _ in 0..30 {
+            y += 10.0 * dt as f64;
+            let p = pitched_pose(y, 35.0);
+            let cam_fwd = pitched_pose(y, 15.0).fwd;
+            last = st.step(veh_id, p, p.right, cam_fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let wheelie_pitch = last.expect("wheelie offset").pitch_rad.to_degrees();
+        assert!(
+            (-23.0..=-18.0).contains(&wheelie_pitch),
+            "expected ~-21 deg wheelie counter-pitch, got {wheelie_pitch}"
+        );
+        assert!(st.last_trace.blend > 0.95, "manual pitch should not fade bike blend: {}", st.last_trace.blend);
+
+        for _ in 0..30 {
+            y += 10.0 * dt as f64;
+            let p = pitched_pose(y, -40.0);
+            last = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let stoppie_pitch = last.expect("stoppie offset").pitch_rad.to_degrees();
+        assert!(
+            (10.0..=14.0).contains(&stoppie_pitch),
+            "expected ~+11.9 deg stoppie counter-pitch, got {stoppie_pitch}"
+        );
+
+        for _ in 0..30 {
+            y += 10.0 * dt as f64;
+            let p = pitched_pose(y, 35.0);
+            last = st.step(veh_id, p, Vec3::new(0.0, -1.0, 0.0), Vec3::new(1.0, 0.0, 0.0), VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let side_pitch = last.map_or(0.0, |o| o.pitch_rad.to_degrees().abs());
+        assert!(side_pitch < 0.2, "expected sideways freelook fade near zero, got {side_pitch}");
+    }
+
+    #[test]
+    fn bike_cornering_counter_rolls_and_hangs_inside_turn() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x5678_1111;
+        let dt = 0.025;
+        let lean_deg = 32.0f32;
+        let (sl, cl) = lean_deg.to_radians().sin_cos();
+        let mut y = 0.0;
+        let mut last = None;
+        for _ in 0..45 {
+            y += 18.0 * dt as f64;
+            let p = Pose {
+                right: Vec3::new(cl, 0.0, -sl),
+                fwd: Vec3::new(0.0, 1.0, 0.0),
+                up: Vec3::new(sl, 0.0, cl),
+                pos: [0.0, y, 0.0],
+                sector: [0, 0],
+            };
+            last = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let off = last.expect("bike lean offset");
+        let roll_deg = off.roll_rad.to_degrees();
+        assert!(
+            roll_deg < -14.0 && roll_deg > -22.0,
+            "leaning right should counter-roll CCW toward horizon, got {roll_deg}"
+        );
+        assert!(
+            off.shift_local.x > 0.035,
+            "leaning right should shift head inward (+right), got {}",
+            off.shift_local.x
+        );
+        assert!(
+            off.shift_local.z < -0.010,
+            "leaning right should drop head slightly toward apex, got {}",
+            off.shift_local.z
+        );
+
+        let mut st_parked = DriveCamState::default();
+        let mut parked_last = None;
+        let (sp_l, cp_l) = 16.0f32.to_radians().sin_cos();
+        for _ in 0..35 {
+            let p = Pose {
+                right: Vec3::new(cp_l, 0.0, -sp_l),
+                fwd: Vec3::new(0.0, 1.0, 0.0),
+                up: Vec3::new(sp_l, 0.0, cp_l),
+                pos: [0.0, 0.0, 0.0],
+                sector: [0, 0],
+            };
+            parked_last = st_parked.step(veh_id + 1, p, p.right, p.fwd, VehicleClass::Bicycle, false, true, dt, dt, &cfg);
+        }
+        let parked = parked_last.expect("parked tilted bicycle offset");
+        assert!(parked.roll_rad.to_degrees() < -6.0, "parked bike should still level horizon, got {}", parked.roll_rad.to_degrees());
+        assert!(parked.shift_local.x.abs() < 1e-4 && parked.shift_local.z.abs() < 1e-4, "parked kickstand tilt should not shift head: {:?}", parked.shift_local);
+    }
+
+    #[test]
+    fn bike_wheelie_peeks_head_out_to_the_side() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x5678_2222;
+        let dt = 0.025;
+        let (sp, cp) = 32.0f32.to_radians().sin_cos();
+        let mut y = 0.0;
+        let mut last = None;
+        for _ in 0..45 {
+            y += 14.0 * dt as f64;
+            let p = Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, cp, sp),
+                up: Vec3::new(0.0, -sp, cp),
+                pos: [0.0, y, 0.0],
+                sector: [0, 0],
+            };
+            last = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let off = last.expect("motorbike wheelie peek offset");
+        assert!(
+            off.shift_local.x < -0.20,
+            "motorbike wheelie should peek left, got {}",
+            off.shift_local.x
+        );
+        assert!(
+            off.roll_rad.to_degrees() < -4.0,
+            "left wheelie peek should tilt head left, got {}",
+            off.roll_rad.to_degrees()
+        );
+        assert!(
+            off.shift_local.y > 0.015,
+            "wheelie peek should lean slightly forward, got {}",
+            off.shift_local.y
+        );
+
+        let mut st_bmx = DriveCamState::default();
+        let mut yb = 0.0;
+        let mut last_bmx = None;
+        for _ in 0..45 {
+            yb += 10.0 * dt as f64;
+            let p = Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, cp, sp),
+                up: Vec3::new(0.0, -sp, cp),
+                pos: [0.0, yb, 0.0],
+                sector: [0, 0],
+            };
+            last_bmx = st_bmx.step(veh_id + 1, p, p.right, p.fwd, VehicleClass::Bicycle, false, true, dt, dt, &cfg);
+        }
+        let bmx_off = last_bmx.expect("bicycle wheelie offset");
+        assert!(
+            bmx_off.pitch_rad.to_degrees() < -15.0,
+            "bicycle wheelie should still counter-pitch toward horizon, got {}",
+            bmx_off.pitch_rad.to_degrees()
+        );
+        assert!(
+            bmx_off.shift_local.x.abs() < 1e-4,
+            "bicycle wheelie should not side-peek, got {}",
+            bmx_off.shift_local.x
+        );
+        assert!(
+            bmx_off.roll_rad.to_degrees().abs() < 0.1,
+            "bicycle wheelie should not tilt head for side-peek, got {}",
+            bmx_off.roll_rad.to_degrees()
+        );
+
+        let (sl, cl) = 14.0f32.to_radians().sin_cos();
+        // Leaning right mid-wheelie keeps the peek side locked instead of swinging across the tank
+        for _ in 0..30 {
+            y += 14.0 * dt as f64;
+            let p = Pose {
+                right: Vec3::new(cl, 0.0, -sl),
+                fwd: Vec3::new(0.0, cp, sp),
+                up: Vec3::new(sl * cp, -sp, cl * cp),
+                pos: [0.0, y, 0.0],
+                sector: [0, 0],
+            };
+            last = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let locked_off = last.expect("mid-wheelie locked peek offset");
+        assert!(
+            locked_off.shift_local.x < -0.15,
+            "mid-wheelie lean should not flip peek side across the tank, got {}",
+            locked_off.shift_local.x
+        );
+
+        // Dropping the nose while leaning right selects the right side for the next wheelie
+        for _ in 0..10 {
+            y += 14.0 * dt as f64;
+            let p = Pose {
+                right: Vec3::new(cl, 0.0, -sl),
+                fwd: Vec3::new(0.0, 1.0, 0.0),
+                up: Vec3::new(sl, 0.0, cl),
+                pos: [0.0, y, 0.0],
+                sector: [0, 0],
+            };
+            st.step(veh_id, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        for _ in 0..50 {
+            y += 14.0 * dt as f64;
+            let p = Pose {
+                right: Vec3::new(cl, 0.0, -sl),
+                fwd: Vec3::new(0.0, cp, sp),
+                up: Vec3::new(sl * cp, -sp, cl * cp),
+                pos: [0.0, y, 0.0],
+                sector: [0, 0],
+            };
+            last = st.step(veh_id, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+        }
+        let right_off = last.expect("right-leaning wheelie peek offset");
+        assert!(
+            right_off.shift_local.x > 0.20,
+            "pulling up from a right lean should peek to the right, got {}",
+            right_off.shift_local.x
+        );
+    }
+
+    #[test]
+    fn quad_leans_inward_in_turns_and_keeps_hill_pitch() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let veh_id = 0x5678_3333;
+        let dt = 0.025;
+        let radius = 18.0f64;
+        let omega = 0.70f64;
+        let mut theta = 0.0f64;
+        let mut last = None;
+        for _ in 0..50 {
+            theta += omega * dt as f64;
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            // Clockwise circle in XY (turning right): fwd = (c, -s, 0), right = (-s, -c, 0)
+            let p = Pose {
+                right: Vec3::new(-s, -c, 0.0),
+                fwd: Vec3::new(c, -s, 0.0),
+                up: Vec3::new(0.0, 0.0, 1.0),
+                pos: [radius * theta.sin(), radius * theta.cos(), 0.0],
+                sector: [0, 0],
+            };
+            // Resting camera pitches ~12 deg down over handlebars; should keep full blend
+            let cam_fwd = Vec3::new(p.fwd.x * 0.978, p.fwd.y * 0.978, -0.208).normalized().unwrap();
+            last = st.step(veh_id, p, p.right, cam_fwd, VehicleClass::Quad, false, true, dt, dt, &cfg);
+        }
+        let turn_off = last.expect("quad cornering offset");
+        assert!(st.last_trace.blend > 0.95, "quad downward resting pitch should not fade blend: {}", st.last_trace.blend);
+        assert!(
+            turn_off.shift_local.x > 0.04,
+            "quad turning right should shift rider inward (+right), got {}",
+            turn_off.shift_local.x
+        );
+        assert!(
+            turn_off.roll_rad.to_degrees() > 2.5,
+            "quad turning right should tilt head inward (+roll), got {}",
+            turn_off.roll_rad.to_degrees()
+        );
+        assert!(
+            turn_off.shift_local.z < -0.01,
+            "quad turning right should crouch slightly into turn, got {}",
+            turn_off.shift_local.z
+        );
+
+        let mut st_hill = DriveCamState::default();
+        let (sp, cp) = 25.0f32.to_radians().sin_cos();
+        let mut y = 0.0;
+        let mut last_hill = None;
+        for _ in 0..45 {
+            y += 12.0 * dt as f64;
+            let p = Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, cp, sp),
+                up: Vec3::new(0.0, -sp, cp),
+                pos: [0.0, y, 0.0],
+                sector: [0, 0],
+            };
+            last_hill = st_hill.step(veh_id + 1, p, p.right, p.fwd, VehicleClass::Quad, false, true, dt, dt, &cfg);
+        }
+        let hill_off = last_hill.expect("quad uphill offset");
+        let hill_pitch = hill_off.pitch_rad.to_degrees();
+        assert!(
+            (2.0..=6.0).contains(&hill_pitch),
+            "quad climbing a 25 deg hill should use terrain pitch rather than bike horizon leveling, got {hill_pitch}"
+        );
+        assert!(
+            hill_off.shift_local.x.abs() < 1e-4,
+            "quad climb should not side-peek, got {}",
+            hill_off.shift_local.x
+        );
+    }
+
+    #[test]
+    fn impulse_spring_hits_calibrated_peak_and_respects_rebound() {
+        let mut s_crit = ImpulseSpring1D::default();
+        s_crit.kick(0.06, 0.0);
+        let mut max_c = 0.0f32;
+        let mut min_c = 0.0f32;
+        for _ in 0..80 {
+            let v = s_crit.step(0.0, 0.01);
+            max_c = max_c.max(v);
+            min_c = min_c.min(v);
+        }
+        assert!((max_c - 0.06).abs() < 0.002, "critical peak mismatch: {max_c}");
+        assert!(min_c >= -1e-4, "critical damping should not overshoot: {min_c}");
+
+        let mut s_reb = ImpulseSpring1D::default();
+        s_reb.kick(0.06, 0.35);
+        let mut max_r = 0.0f32;
+        let mut min_r = 0.0f32;
+        for _ in 0..100 {
+            let v = s_reb.step(0.35, 0.01);
+            max_r = max_r.max(v);
+            min_r = min_r.min(v);
+        }
+        assert!((max_r - 0.06).abs() < 0.002, "rebound peak mismatch: {max_r}");
+        assert!(min_r < -0.003 && min_r > -0.008, "expected gentle ~8% rebound, got {min_r}");
+    }
+
+    #[test]
+    fn planar_crashes_handle_front_rear_side_and_oblique_angles() {
+        let cfg = DriveCamConfig::default();
+        let dt = 1.0 / 30.0;
+        let pose_at = |x: f64, y: f64| Pose {
+            right: Vec3::new(1.0, 0.0, 0.0),
+            fwd: Vec3::new(0.0, 1.0, 0.0),
+            up: Vec3::new(0.0, 0.0, 1.0),
+            pos: [x, y, 0.0],
+            sector: [0, 0],
+        };
+
+        let mut st = DriveCamState::default();
+        let mut y = 0.0;
+        for _ in 0..15 {
+            y += 20.0 * dt as f64;
+            let p = pose_at(0.0, y);
+            st.step(1, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+        }
+        let mut max_sy = 0.0f32;
+        let mut min_pitch = 0.0f32;
+        for _ in 0..15 {
+            let p = pose_at(0.0, y);
+            if let Some(o) = st.step(1, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg) {
+                max_sy = max_sy.max(o.shift_local.y);
+                min_pitch = min_pitch.min(o.pitch_rad.to_degrees());
+            }
+        }
+        assert!(max_sy > 0.045, "frontal crash should throw head forward past cruising clamp, got {max_sy}");
+        assert!(min_pitch < -4.0, "frontal crash should pitch nose down, got {min_pitch}");
+
+        st.reset();
+        let mut y_r = 0.0;
+        for _ in 0..15 {
+            let p = pose_at(0.0, y_r);
+            st.step(2, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+        }
+        let mut min_sy = 0.0f32;
+        let mut max_pitch = 0.0f32;
+        for _ in 0..15 {
+            y_r += 15.0 * dt as f64;
+            let p = pose_at(0.0, y_r);
+            if let Some(o) = st.step(2, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg) {
+                min_sy = min_sy.min(o.shift_local.y);
+                max_pitch = max_pitch.max(o.pitch_rad.to_degrees());
+            }
+        }
+        assert!(min_sy < -0.02, "rear-end hit should push head backward, got {min_sy}");
+        assert!(min_sy.abs() < max_sy, "rear headrest travel should stay smaller than frontal lunge");
+        assert!(max_pitch > 1.5, "rear-end hit should tilt nose up, got {max_pitch}");
+
+        st.reset();
+        let mut x_s = 0.0;
+        for _ in 0..15 {
+            let p = pose_at(x_s, 0.0);
+            st.step(3, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+        }
+        let mut min_sx = 0.0f32;
+        let mut min_roll = 0.0f32;
+        for _ in 0..15 {
+            x_s += 15.0 * dt as f64;
+            let p = pose_at(x_s, 0.0);
+            if let Some(o) = st.step(3, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg) {
+                min_sx = min_sx.min(o.shift_local.x);
+                min_roll = min_roll.min(o.roll_rad.to_degrees());
+            }
+        }
+        assert!(min_sx < -0.03, "left T-bone should throw head left, got {min_sx}");
+        assert!(min_roll < -2.5, "left T-bone should roll left toward impact, got {min_roll}");
+
+        st.reset();
+        let (mut xo, mut yo) = (0.0, 0.0);
+        for _ in 0..15 {
+            xo += 10.0 * dt as f64;
+            yo += 10.0 * dt as f64;
+            let p = pose_at(xo, yo);
+            st.step(4, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+        }
+        let mut ob_sx = 0.0f32;
+        let mut ob_sy = 0.0f32;
+        for _ in 0..15 {
+            let p = pose_at(xo, yo);
+            if let Some(o) = st.step(4, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg) {
+                ob_sx = ob_sx.max(o.shift_local.x);
+                ob_sy = ob_sy.max(o.shift_local.y);
+            }
+        }
+        assert!(ob_sx > 0.02 && ob_sy > 0.03, "45-deg impact should move head diagonally: sx={ob_sx}, sy={ob_sy}");
+
+        st.reset();
+        let radius = 30.0f64;
+        let omega = 1.0f64;
+        let mut theta = 0.0f64;
+        for i in 0..45 {
+            theta += omega * dt as f64;
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            let p = Pose {
+                right: Vec3::new(-c, s, 0.0),
+                fwd: Vec3::new(-s, -c, 0.0),
+                up: Vec3::new(0.0, 0.0, 1.0),
+                pos: [radius * theta.cos(), -radius * theta.sin(), 0.0],
+                sector: [0, 0],
+            };
+            st.step(5, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            if i >= 12 {
+                assert_eq!(st.last_trace.impact_kick, 0.0, "false side impact in 3g steady turn at frame {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn watercraft_levels_waves_leans_into_carves_and_looks_into_turn() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let dt = 1.0 / 60.0;
+
+        // Cresting a +20 deg wake with -10 deg nose-down resting camera pitch keeps full blend and counter-pitches down
+        let pitch = 20.0f32.to_radians();
+        let (sp, cp) = pitch.sin_cos();
+        let cam_pitch = 10.0f32.to_radians();
+        let (scp, ccp) = cam_pitch.sin_cos();
+        let mut out = None;
+        for i in 0..50 {
+            let p = Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, cp, sp),
+                up: Vec3::new(0.0, -sp, cp),
+                pos: [0.0, 14.0 * i as f64 * dt as f64, 0.0],
+                sector: [0, 0],
+            };
+            let cam_fwd = Vec3::new(0.0, ccp, scp);
+            out = st.step(10, p, p.right, cam_fwd, VehicleClass::Watercraft, false, true, dt, dt, &cfg);
+        }
+        let o = out.unwrap();
+        assert!(st.last_trace.blend > 0.99, "nose-down resting boat pitch should keep full blend, got {}", st.last_trace.blend);
+        assert!(
+            o.pitch_rad.to_degrees() < -6.0,
+            "20 deg wake crest should counter-pitch toward horizon, got {:.2}",
+            o.pitch_rad.to_degrees()
+        );
+
+        // Right carving turn (+yaw_rate, right bank +22 deg, stern-out slip v_right < 0):
+        // camera must look right (+yaw), counter-roll left (-roll), and shift head right (+sx)
+        st.reset();
+        let bank = 22.0f32.to_radians();
+        let (sb, cb) = bank.sin_cos();
+        let omega = 1.0f64;
+        let speed = 15.0f64;
+        let mut theta = 0.0f64;
+        let mut pos = [0.0f64, 0.0, 0.0];
+        let mut carve_out = None;
+        for _ in 0..60 {
+            theta += omega * dt as f64;
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            let fwd = Vec3::new(s, c, 0.0);
+            let flat_right = Vec3::new(c, -s, 0.0);
+            // Boat travels forward + stern-out skid (velocity slightly left of bow -> negative v_right)
+            let vel = fwd.scale(speed as f32).add(flat_right.scale(-5.0));
+            pos[0] += vel.x as f64 * dt as f64;
+            pos[1] += vel.y as f64 * dt as f64;
+            let right = Vec3::new(flat_right.x * cb, flat_right.y * cb, -sb);
+            let up = right.cross(fwd).normalized().unwrap();
+            let p = Pose { right, fwd, up, pos, sector: [0, 0] };
+            carve_out = st.step(11, p, p.right, p.fwd, VehicleClass::Watercraft, false, true, dt, dt, &cfg);
+        }
+        let co = carve_out.unwrap();
+        assert!(co.yaw_rad.to_degrees() > 6.0, "boat carving right with stern slip should look right, got {:.2}", co.yaw_rad.to_degrees());
+        assert!(co.roll_rad.to_degrees() < -8.0, "22 deg right bank should counter-roll left, got {:.2}", co.roll_rad.to_degrees());
+        assert!(co.shift_local.x > 0.025, "22 deg right carve at speed should lean head right, got {:.4}", co.shift_local.x);
+
+        // Idle kayak bobbing at 20 deg roll should still level roll, without shifting head sideways
+        st.reset();
+        let mut idle_out = None;
+        for _ in 0..40 {
+            let p = Pose {
+                right: Vec3::new(cb, 0.0, -sb),
+                fwd: Vec3::new(0.0, 1.0, 0.0),
+                up: Vec3::new(sb, 0.0, cb),
+                pos: [0.0, 0.0, 0.0],
+                sector: [0, 0],
+            };
+            idle_out = st.step(12, p, p.right, p.fwd, VehicleClass::Watercraft, false, true, dt, dt, &cfg);
+        }
+        let io = idle_out.unwrap();
+        assert!(io.roll_rad.to_degrees() < -8.0, "idle boat roll should still level toward horizon");
+        assert!(io.shift_local.x.abs() < 0.002, "idle boat should not shift head sideways, got {:.4}", io.shift_local.x);
+    }
+
+    #[test]
+    fn vertical_landing_and_wave_slam_compress_head_down_and_nod_pitch() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let dt = 1.0 / 60.0;
+        let pose_at_z = |y: f64, z: f64| Pose {
+            right: Vec3::new(1.0, 0.0, 0.0),
+            fwd: Vec3::new(0.0, 1.0, 0.0),
+            up: Vec3::new(0.0, 0.0, 1.0),
+            pos: [0.0, y, z],
+            sector: [0, 0],
+        };
+
+        // Falling off a storm wave (-5 m/s vertical) while moving forward at 15 m/s
+        let (mut y, mut z) = (0.0, 4.0);
+        for _ in 0..20 {
+            y += 15.0 * dt as f64;
+            z -= 5.0 * dt as f64;
+            let p = pose_at_z(y, z);
+            st.step(20, p, p.right, p.fwd, VehicleClass::Watercraft, false, true, dt, dt, &cfg);
+        }
+        // Splashdown: vertical velocity abruptly arrested to 0 m/s
+        let mut min_sz = 0.0f32;
+        let mut min_pitch = 0.0f32;
+        for _ in 0..25 {
+            y += 15.0 * dt as f64;
+            let p = pose_at_z(y, z);
+            if let Some(o) = st.step(20, p, p.right, p.fwd, VehicleClass::Watercraft, false, true, dt, dt, &cfg) {
+                min_sz = min_sz.min(o.shift_local.z);
+                min_pitch = min_pitch.min(o.pitch_rad.to_degrees());
+            }
+        }
+        assert!(min_sz < -0.025, "wave slam should compress head downward, got {min_sz:.4}");
+        assert!(min_pitch < -1.0, "wave slam should nod pitch forward/down, got {min_pitch:.2}");
+
+        // Normal gentle road/wave heave (< 0.8 g) must not trigger a landing kick
+        st.reset();
+        let mut t = 0.0f64;
+        for i in 0..90 {
+            t += dt as f64;
+            let z_bob = 0.25 * (t * 2.5).sin();
+            let p = pose_at_z(12.0 * t, z_bob);
+            st.step(21, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            if i >= 12 {
+                assert_eq!(st.last_trace.impact_kick, 0.0, "gentle heave should not trigger landing kick at frame {i}");
+            }
+        }
+
+        // Smooth valley floor at 35 m/s, pitch_rate = 0.45 rad/s (1.6 g centripetal along up) must not fire
+        st.reset();
+        let valley_speed = 35.0f64;
+        let pitch_rate = 0.45f64;
+        let valley_r = valley_speed / pitch_rate;
+        let mut ang = -0.35f64;
+        for i in 0..60 {
+            ang += pitch_rate * dt as f64;
+            let (sa, ca) = (ang.sin() as f32, ang.cos() as f32);
+            let p = Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, ca, sa),
+                up: Vec3::new(0.0, -sa, ca),
+                pos: [0.0, valley_r * ang.sin(), -valley_r * ang.cos()],
+                sector: [0, 0],
+            };
+            st.step(22, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            if i >= 18 {
+                assert_eq!(st.last_trace.impact_kick, 0.0, "smooth valley must not fire landing kick at frame {i}");
+            }
+        }
+
+        // Motorbike leaned 55 deg in a steady 1.53 g corner must not fire vertical landing kicks
+        st.reset();
+        let lean = 55.0f32.to_radians();
+        let (sl, cl) = lean.sin_cos();
+        let turn_r = 40.0f64;
+        let turn_omega = (1.53 * GRAVITY as f64 / turn_r).sqrt();
+        let mut theta = 0.0f64;
+        for i in 0..60 {
+            theta += turn_omega * dt as f64;
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            let fwd = Vec3::new(-s, c, 0.0);
+            let flat_right = Vec3::new(c, s, 0.0);
+            let right = Vec3::new(flat_right.x * cl, flat_right.y * cl, sl);
+            let up = right.cross(fwd).normalized().unwrap();
+            let p = Pose {
+                right,
+                fwd,
+                up,
+                pos: [turn_r * theta.cos(), turn_r * theta.sin(), 0.0],
+                sector: [0, 0],
+            };
+            st.step(23, p, p.right, p.fwd, VehicleClass::Motorbike, false, true, dt, dt, &cfg);
+            if i >= 18 {
+                assert_eq!(st.last_trace.impact_kick, 0.0, "banked bike turn must not fire landing kick at frame {i}");
+            }
+        }
+
+        // Inverted car in free fall (up = -Z, accelerating at -1.2 g world Z) must not fire landing kicks
+        st.reset();
+        let mut vz = 0.0f64;
+        let mut z_inv = 50.0f64;
+        for i in 0..40 {
+            vz -= 1.2 * GRAVITY as f64 * dt as f64;
+            z_inv += vz * dt as f64;
+            let p = Pose {
+                right: Vec3::new(-1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, 1.0, 0.0),
+                up: Vec3::new(0.0, 0.0, -1.0),
+                pos: [0.0, 15.0 * i as f64 * dt as f64, z_inv],
+                sector: [0, 0],
+            };
+            st.step(24, p, p.right, p.fwd, VehicleClass::Car, false, true, dt, dt, &cfg);
+            if i >= 12 {
+                assert_eq!(st.last_trace.impact_kick, 0.0, "inverted free fall must not fire landing kick at frame {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn plane_pulls_g_sinks_into_seat_rolls_with_inertia_and_floats_inverted() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let dt = 1.0 / 60.0;
+
+        // Coordinated 60 deg right bank at 50 m/s (2g proper load, +1g delta -> sink into seat, look right & up into pull, zero landing kick)
+        let bank = 60.0f32.to_radians();
+        let (sb, cb) = bank.sin_cos();
+        let speed = 50.0f64;
+        let lat_a = GRAVITY as f64 * (bank as f64).tan(); // sqrt(3)*g
+        let radius = speed * speed / lat_a;
+        let omega = speed / radius;
+        let mut theta = 0.0f64;
+        let mut bank_out = None;
+        for i in 0..80 {
+            theta += omega * dt as f64;
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            let fwd = Vec3::new(s, c, 0.0);
+            let flat_right = Vec3::new(c, -s, 0.0);
+            let right = Vec3::new(flat_right.x * cb, flat_right.y * cb, -sb);
+            let up = right.cross(fwd).normalized().unwrap();
+            let p = Pose {
+                right,
+                fwd,
+                up,
+                pos: [-radius * theta.cos(), radius * theta.sin(), 100.0],
+                sector: [0, 0],
+            };
+            bank_out = st.step(30, p, p.right, p.fwd, VehicleClass::Plane, false, true, dt, dt, &cfg);
+            if i >= 20 {
+                assert_eq!(st.last_trace.impact_kick, 0.0, "coordinated 2g plane bank must not false-trigger landing at frame {i}");
+            }
+        }
+        let bo = bank_out.unwrap();
+        assert!(bo.shift_local.z < -0.010, "2g bank should sink pilot into seat, got {:.4}", bo.shift_local.z);
+        assert!(bo.shift_local.x.abs() < 0.004, "coordinated bank should have minimal sideways throw, got {:.4}", bo.shift_local.x);
+        assert!(bo.yaw_rad.to_degrees() > 2.5, "60 deg right bank should look right into turn, got {:.2}", bo.yaw_rad.to_degrees());
+        assert!(bo.pitch_rad.to_degrees() > 2.0, "2g pull into bank should pitch gaze up into turn, got {:.2}", bo.pitch_rad.to_degrees());
+        assert!(bo.roll_rad.to_degrees().abs() < 0.5, "steady held bank should not fight cockpit roll, got {:.2}", bo.roll_rad.to_degrees());
+
+        // Fast right roll (+60 deg/s): head roll lags left (negative roll offset)
+        st.reset();
+        let roll_rate = 60.0f32.to_radians();
+        let mut roll_out = None;
+        for i in 0..25 {
+            let a = roll_rate * i as f32 * dt;
+            let (sa, ca) = a.sin_cos();
+            let p = Pose {
+                right: Vec3::new(ca, 0.0, -sa),
+                fwd: Vec3::new(0.0, 1.0, 0.0),
+                up: Vec3::new(sa, 0.0, ca),
+                pos: [0.0, 50.0 * i as f64 * dt as f64, 100.0],
+                sector: [0, 0],
+            };
+            roll_out = st.step(31, p, p.right, p.fwd, VehicleClass::Plane, false, true, dt, dt, &cfg);
+        }
+        let ro = roll_out.unwrap();
+        assert!(ro.roll_rad.to_degrees() < -1.5, "fast right roll should lag left, got {:.2}", ro.roll_rad.to_degrees());
+
+        // Steady inverted level flight (up = -Z): pilot hangs toward canopy (+sz), yaw stays centered
+        st.reset();
+        let mut inv_out = None;
+        for i in 0..60 {
+            let p = Pose {
+                right: Vec3::new(-1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, 1.0, 0.0),
+                up: Vec3::new(0.0, 0.0, -1.0),
+                pos: [0.0, 50.0 * i as f64 * dt as f64, 100.0],
+                sector: [0, 0],
+            };
+            inv_out = st.step(32, p, p.right, p.fwd, VehicleClass::Plane, false, true, dt, dt, &cfg);
+        }
+        let io = inv_out.unwrap();
+        assert!(io.shift_local.z > 0.020, "inverted cruise should float pilot toward canopy, got {:.4}", io.shift_local.z);
+        assert!(io.yaw_rad.to_degrees().abs() < 0.2, "inverted cruise should keep yaw centered, got {:.2}", io.yaw_rad.to_degrees());
+
+        // High-speed jet snap pull-up + side slip at 120 m/s must not fire mid-air impact kicks
+        st.reset();
+        let (mut jx, mut jy, mut jz) = (0.0f64, 0.0f64, 300.0f64);
+        let (mut jvx, mut jvz) = (0.0f64, 0.0f64);
+        for i in 0..45 {
+            if i >= 15 && i < 25 {
+                jvx += 35.0 * dt as f64;
+                jvz += 40.0 * dt as f64;
+            }
+            jx += jvx * dt as f64;
+            jy += 120.0 * dt as f64;
+            jz += jvz * dt as f64;
+            let p = Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, 1.0, 0.0),
+                up: Vec3::new(0.0, 0.0, 1.0),
+                pos: [jx, jy, jz],
+                sector: [0, 0],
+            };
+            st.step(35, p, p.right, p.fwd, VehicleClass::Plane, false, true, dt, dt, &cfg);
+            assert_eq!(st.last_trace.impact_kick, 0.0, "high-speed jet maneuver must not fire impact kick at frame {i}");
+        }
+    }
+
+    #[test]
+    fn helicopter_stabilizes_tilt_looks_into_turns_and_keeps_blend() {
+        let cfg = DriveCamConfig::default();
+        let mut st = DriveCamState::default();
+        let dt = 1.0 / 60.0;
+
+        // Forward cruise pitched -22 deg nose-down with -9 deg nose-down resting camera offset:
+        // must keep full blend and lift gaze gently toward horizon
+        let vp = (-22.0f32).to_radians();
+        let (svp, cvp) = vp.sin_cos();
+        let cp = (-31.0f32).to_radians();
+        let (scp, ccp) = cp.sin_cos();
+        let mut out = None;
+        for i in 0..60 {
+            let p = Pose {
+                right: Vec3::new(1.0, 0.0, 0.0),
+                fwd: Vec3::new(0.0, cvp, svp),
+                up: Vec3::new(0.0, -svp, cvp),
+                pos: [0.0, 30.0 * i as f64 * dt as f64, 80.0],
+                sector: [0, 0],
+            };
+            let cam_fwd = Vec3::new(0.0, ccp, scp);
+            out = st.step(33, p, p.right, cam_fwd, VehicleClass::Helicopter, false, true, dt, dt, &cfg);
+        }
+        let o = out.unwrap();
+        assert!(st.last_trace.blend > 0.99, "heli -9 deg resting camera pitch should keep full blend, got {}", st.last_trace.blend);
+        assert!(o.pitch_rad.to_degrees() > 2.5, "heli -22 deg forward cruise should lift gaze toward horizon, got {:.2}", o.pitch_rad.to_degrees());
+
+        // Banked right turn (+yaw_rate, +30 deg right bank, lateral skid):
+        // must look right (+yaw) and gently counter-roll left (-roll)
+        st.reset();
+        let bank = 30.0f32.to_radians();
+        let (sb, cb) = bank.sin_cos();
+        let omega = 0.5f64;
+        let mut theta = 0.0f64;
+        let mut pos = [0.0f64, 0.0, 80.0];
+        let mut turn_out = None;
+        for _ in 0..60 {
+            theta += omega * dt as f64;
+            let (s, c) = (theta.sin() as f32, theta.cos() as f32);
+            let fwd = Vec3::new(s, c, 0.0);
+            let flat_right = Vec3::new(c, -s, 0.0);
+            let vel = fwd.scale(25.0).add(flat_right.scale(-4.0));
+            pos[0] += vel.x as f64 * dt as f64;
+            pos[1] += vel.y as f64 * dt as f64;
+            let right = Vec3::new(flat_right.x * cb, flat_right.y * cb, -sb);
+            let up = right.cross(fwd).normalized().unwrap();
+            let p = Pose { right, fwd, up, pos, sector: [0, 0] };
+            turn_out = st.step(34, p, p.right, p.fwd, VehicleClass::Helicopter, false, true, dt, dt, &cfg);
+        }
+        let to = turn_out.unwrap();
+        assert!(to.yaw_rad.to_degrees() > 3.5, "heli turning right should look right despite skid, got {:.2}", to.yaw_rad.to_degrees());
+        assert!(to.roll_rad.to_degrees() < -4.0, "heli 30 deg right bank should gently counter-roll left, got {:.2}", to.roll_rad.to_degrees());
+    }
+
+    #[test]
+    fn config_parse_overrides_and_clamps() {
+        let cfg = DriveCamConfig::parse(
+            "enabled = off\ndrift_look_strength = 9.0\nmax_yaw_deg = 35\nyaw_release_secs = 0.42\nbike_wheelie_level = 0.65\nbike_stoppie_level = 0.30\nbike_roll_level = 0.60\nbike_roll_max_deg = 25\nbike_lean_shift_m = 0.07\nbike_lean_drop_m = 0.025\nbike_wheelie_peek_m = 0.28\nbike_wheelie_peek_roll_deg = 7.5\nquad_lean_shift_m = 0.08\nquad_lean_drop_m = 0.03\nquad_lean_roll_deg = 5.5\nboat_pitch_level = 0.55\nboat_roll_level = 0.60\nboat_lean_shift_m = 0.05\nboat_bump_scale = 2.0\naircraft_enabled = off\naircraft_g_sink_m_per_g = 0.02\naircraft_look_strength = 0.8\naircraft_roll_inertia = 0.7\nheli_horizon_level = 0.25\nimpact_front_shift_m = 0.07\nimpact_rear_shift_m = 0.025\nimpact_side_shift_m = 0.05\nimpact_side_roll_deg = 4.5\nimpact_vertical_shift_m = 0.065\nimpact_rebound = 0.5\n",
+        );
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.drift_look_strength, 1.2);
+        assert_eq!(cfg.max_yaw_deg, 35.0);
+        assert_eq!(cfg.yaw_release_secs, 0.42);
+        assert_eq!(cfg.bike_wheelie_level, 0.65);
+        assert_eq!(cfg.bike_stoppie_level, 0.30);
+        assert_eq!(cfg.bike_roll_level, 0.60);
+        assert_eq!(cfg.bike_roll_max_deg, 25.0);
+        assert_eq!(cfg.bike_lean_shift_m, 0.07);
+        assert_eq!(cfg.bike_lean_drop_m, 0.025);
+        assert_eq!(cfg.bike_wheelie_peek_m, 0.28);
+        assert_eq!(cfg.bike_wheelie_peek_roll_deg, 7.5);
+        assert_eq!(cfg.quad_lean_shift_m, 0.08);
+        assert_eq!(cfg.quad_lean_drop_m, 0.03);
+        assert_eq!(cfg.quad_lean_roll_deg, 5.5);
+        assert_eq!(cfg.boat_pitch_level, 0.55);
+        assert_eq!(cfg.boat_roll_level, 0.60);
+        assert_eq!(cfg.boat_lean_shift_m, 0.05);
+        assert_eq!(cfg.boat_bump_scale, 2.0);
+        assert!(!cfg.aircraft_enabled);
+        assert_eq!(cfg.aircraft_g_sink_m_per_g, 0.02);
+        assert_eq!(cfg.aircraft_look_strength, 0.8);
+        assert_eq!(cfg.aircraft_roll_inertia, 0.7);
+        assert_eq!(cfg.heli_horizon_level, 0.25);
+        assert_eq!(cfg.impact_front_shift_m, 0.07);
+        assert_eq!(cfg.impact_rear_shift_m, 0.025);
+        assert_eq!(cfg.impact_side_shift_m, 0.05);
+        assert_eq!(cfg.impact_side_roll_deg, 4.5);
+        assert_eq!(cfg.impact_vertical_shift_m, 0.065);
+        assert_eq!(cfg.impact_rebound, 0.5);
+
+        let clamped = DriveCamConfig::parse(
+            "aircraft_g_sink_m_per_g = 9.0\naircraft_look_strength = 9.0\naircraft_roll_inertia = 9.0\nheli_horizon_level = 9.0\n",
+        );
+        assert_eq!(clamped.aircraft_g_sink_m_per_g, 0.05);
+        assert_eq!(clamped.aircraft_look_strength, 1.5);
+        assert_eq!(clamped.aircraft_roll_inertia, 1.0);
+        assert_eq!(clamped.heli_horizon_level, 0.6);
+    }
+}

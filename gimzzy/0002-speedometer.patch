@@ -1,8 +1,8 @@
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index d51154c..892b7aa 100644
+index 8e9e4db..73a4dbe 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -13083,6 +13083,7 @@ impl Meter {
+@@ -13052,6 +13052,7 @@ impl Meter {
          }
          self.plots.frame();
          crate::overlay::perf::frame();
@@ -11,7 +11,7 @@ index d51154c..892b7aa 100644
          // `LARP_TITLE_WRITES`, `LARP_BUCKET_CANARY`, `LARP_ALIAS_SHARE=report|verify|textures`.
          crate::titlewatch::frame();
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index d8517c4..c13f578 100644
+index 75c49a2..4663b1e 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
 @@ -16,6 +16,7 @@
@@ -22,7 +22,7 @@ index d8517c4..c13f578 100644
  pub mod memory_saver;
  pub mod mfg_unlock;
  pub mod mfg_unlocker;
-@@ -254,3 +255,64 @@ pub use watch::{
+@@ -253,3 +254,64 @@ pub use watch::{
  pub(crate) fn switch_on(name: &str) -> bool {
      std::env::var(name).map_or(true, |v| v.trim() != "0")
  }
@@ -1084,7 +1084,7 @@ index 0000000..f72b064
 +    }
 +}
 diff --git a/crates/larp-gpu/src/planes.rs b/crates/larp-gpu/src/planes.rs
-index 9cdd478..fc307dc 100644
+index 5ddd0ca..d8392e4 100644
 --- a/crates/larp-gpu/src/planes.rs
 +++ b/crates/larp-gpu/src/planes.rs
 @@ -379,6 +379,23 @@ pub(crate) fn record(
@@ -1720,7 +1720,7 @@ index f68ffde..8d19952 100644
          self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
          events
 diff --git a/crates/larp-hle/src/runtime.rs b/crates/larp-hle/src/runtime.rs
-index 0e12950..0005830 100644
+index a2a5de4..5cd805b 100644
 --- a/crates/larp-hle/src/runtime.rs
 +++ b/crates/larp-hle/src/runtime.rs
 @@ -10,6 +10,7 @@ static MAIN_IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);

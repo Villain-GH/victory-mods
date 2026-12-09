@@ -1,0 +1,30 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index e648bfa..7d31dd7 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -197,6 +197,13 @@ pub fn run(
+         larp_hle::firstperson::disable();
+         println!("first person: GIMZZY's own first-person view is off (View's fourth step is in)");
+     }
++    // Driving camera dynamics in first person, by Stygia (LARP_FP_DRIVECAM=0 leaves them out).
++    // SAFETY: as above; the image stays mapped and nothing of it has run yet.
++    match unsafe { larp_loader::drivecam::install(image.base(), std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)).unwrap_or_default()) } {
++        Some(larp_loader::drivecam::Hooked::Done) => println!("fp-drivecam: first-person driving camera by Stygia is in"),
++        Some(other) => println!("fp-drivecam: not in ({other:?})"),
++        None => {}
++    }
+     // `LARP_GRAPH_NODES=report` (unset: nothing placed): which node or child
+     // job a long task-graph join waited for. Report only. Also places
+     // `LARP_JOIN_WAKE=report|1|all` (unset: nothing placed), which shares
+diff --git a/crates/larp-loader/src/lib.rs b/crates/larp-loader/src/lib.rs
+index 6a2e5e2..05a28a8 100644
+--- a/crates/larp-loader/src/lib.rs
++++ b/crates/larp-loader/src/lib.rs
+@@ -30,6 +30,7 @@ pub use console_insn::patches_start;
+ mod crash;
+ mod crash_dump;
+ mod detour;
++pub mod drivecam;
+ pub mod first_person;
+ pub mod phone_focus;
+ mod hooks;

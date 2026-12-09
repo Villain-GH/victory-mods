@@ -1,0 +1,69 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index bf13e79..36fb881 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -273,6 +273,7 @@ dependencies = [
+ name = "larp-hle"
+ version = "0.1.0"
+ dependencies = [
++ "anyhow",
+  "blake3",
+  "larp-core",
+  "larp-formats",
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 7d31dd7..40ce816 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -188,6 +188,12 @@ pub fn run(
+     crate::hooks::speech(&hash, image.base());
+     crate::hooks::video_planes(&hash, image.base());
+     crate::heap_events::heap_events(&hash, image.base());
++    // Manual 6, the manual gearbox (acts on the player's car in manual mode only;
++    // LARP_MANUAL=0 leaves it out).
++    // SAFETY: the image stays mapped, and no title code has run yet.
++    unsafe { larp_hle::manual_gearbox::install(image.base()) };
++    // The player's car by the game's own word (shift taps were taken on foot beside a parked car).
++    larp_hle::manual_gearbox::set_in_vehicle(larp_loader::drivecam::player_in_vehicle);
+     // First person as a fourth View step (LARP_FIRST_PERSON=1; off: the title is not touched).
+     let size = image.info().size_of_image as usize;
+     // SAFETY: the image stays mapped and nothing of it has run yet.
+diff --git a/crates/larp-hle/Cargo.toml b/crates/larp-hle/Cargo.toml
+index 17407f3..22f00c5 100644
+--- a/crates/larp-hle/Cargo.toml
++++ b/crates/larp-hle/Cargo.toml
+@@ -10,6 +10,7 @@ publish.workspace = true
+ 
+ [dependencies]
+ larp-gpu.workspace = true
++anyhow.workspace = true
+ larp-loader.workspace = true
+ larp-pe.workspace = true
+ larp-core.workspace = true
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index 4287e2e..a8d728b 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -14,6 +14,7 @@
+ pub mod benchfly;
+ pub mod graphnodes;
+ mod host;
++pub mod manual_gearbox; // Manual 6: the player's gearbox (B+X switch; LARP_MANUAL)
+ pub mod hookguard;
+ mod joinwake;
+ pub mod vehicle;
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 8d19952..ff5f2ba 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -744,6 +744,11 @@ impl State {
+             None if HOST_PAD_USED.load(Ordering::Relaxed) => PadState::default(),
+             None => fallback(&keys),
+         };
++        // Manual 6 takes its shift taps and switch out of the real pads.
++        let pad = PadState {
++            buttons: crate::manual_gearbox::filter_pad(pad.buttons, pad.left_trigger, pad.right_trigger, std::time::Instant::now()),
++            ..pad
++        };
+         // For the speedometer's R: brake/reverse (LT) held on any pad given to the title.
+         larp_gpu::brake_held(typed.left_trigger > BRAKE || pad.left_trigger > BRAKE);
+         self.update(devices, PAD, Some(Value::Pad(with_keys(pad, &typed))), now, &mut events);
