@@ -12,7 +12,7 @@ The first-person and speedometer features were written for the VIctory fork firs
 
 ## New in 0.4.0
 
-The mods as plain source, for any larp-family layer: [`mods/`](mods/). First person (with the apartment and phone-call fixes, now also for a call held out on speaker), the first-person driving camera by Stygia, the speedometer, and Manual 6 with its new clutch (hold LB in manual: no torque to the wheels, the engine revs freely; jackonick's 2026-12-06 version, which also acts only while you sit in a vehicle). The four are released together. The patch sets below are unchanged.
+The mods as plain source, for any larp-family layer: [`mods/`](mods/). First person (mine, with the apartment and phone-call fixes, now also for a call held out on speaker), the first-person driving camera and all its updates and fixes by Stygia, the speedometer (mine, with the gear and RPM from Manual 6), and Manual 6 by jackonick with its new clutch (hold LB in manual: no torque to the wheels, the engine revs freely; jackonick's 2026-12-06 version, which also acts only while you sit in a vehicle). The four are released together. The patch sets below are unchanged.
 
 ## 0.3.0
 
