@@ -1,5 +1,8 @@
 //! First-person driving camera dynamics by Stygia (fp-drivecam,
-//! github.com/reqlay/fp-drivecam), reimplemented here with Stygia's permission.
+//! github.com/reqlay/fp-drivecam, MIT, Copyright (c) 2026 reqlay), reimplemented here with Stygia's permission.
+// Copyright (c) 2026 reqlay
+// SPDX-License-Identifier: MIT
+
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_READWRITE,

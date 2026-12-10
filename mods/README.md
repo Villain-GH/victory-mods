@@ -23,7 +23,7 @@ Each hook checks the game's bytes (build 1.0.2.1) before it writes and does noth
 ## Credits
 
 - **Villain-GH** (the maintainer): first person (View's fourth step, the apartment fix), the fix for blurry phone calls (at the face and held out on speaker), and the speedometer.
-- **Stygia**: the first-person driving camera and all its updates and fixes ([fp-drivecam](https://github.com/reqlay/fp-drivecam)), reimplemented here with Stygia's permission.
+- **Stygia**: the first-person driving camera and all its updates and fixes ([fp-drivecam](https://github.com/reqlay/fp-drivecam), MIT, updated to its v0.5.0: brake-to-stop suspension rebound, side-slope camber leveling, a wheelie side-peek scaled to the bike's chassis), reimplemented here with Stygia's permission. Its licence is `files/crates/larp-loader/src/drivecam/LICENSE-fp-drivecam`.
 - **jackonick**: Manual 6 ([jackonick/Manual-6](https://github.com/jackonick/Manual-6)), including the clutch, the in-vehicle check and the gauge hook of its 2026-12-06 version. It supplies the gear and RPM the speedometer shows.
 - The VIctory fork, whose call hooks Manual 6 and the first-person hook build on.
 
